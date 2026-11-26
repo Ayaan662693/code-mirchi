@@ -1,0 +1,19 @@
+.env
+.env.*
+!.env.example
+node_modules/
+dist/
+launchpad.db
+launchpad.db-shm
+launchpad.db-wal
+
+# Private runtime data and generated files
+backups/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.log
+.DS_Store
+coverage/

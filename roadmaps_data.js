@@ -2639,7 +2639,7 @@ if (typeof window !== 'undefined') {
   window.defaultEvents = defaultEvents;
 }
 
-if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { defaultDegrees, defaultRoadmaps, defaultEvents };
-}
 
+
+
+export { defaultDegrees, defaultRoadmaps, defaultEvents };
