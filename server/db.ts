@@ -1,6 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import path from 'node:path';
 import fs from 'node:fs';
+import crypto from 'node:crypto';
 
 const DB_PATH = path.resolve(process.cwd(), 'launchpad.db');
 
@@ -89,7 +90,8 @@ function initSchema(db: DatabaseSync): void {
       contact_type TEXT NOT NULL,
       contact_value TEXT NOT NULL,
       status TEXT DEFAULT 'Open',
-      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      owner_student_id TEXT REFERENCES students(id) ON DELETE SET NULL
     );
     CREATE TABLE IF NOT EXISTS opportunities (
       id TEXT PRIMARY KEY,
@@ -139,7 +141,140 @@ function initSchema(db: DatabaseSync): void {
       saved_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
       FOREIGN KEY (project_id) REFERENCES projects(id)
     );
+    CREATE TABLE IF NOT EXISTS students (
+      id TEXT PRIMARY KEY,
+      email TEXT NOT NULL UNIQUE COLLATE NOCASE,
+      display_name TEXT NOT NULL,
+      password_hash TEXT NOT NULL,
+      password_salt TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS student_sessions (
+      token_hash TEXT PRIMARY KEY,
+      student_id TEXT NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+      expires_at INTEGER NOT NULL,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS student_profiles (
+      student_id TEXT PRIMARY KEY REFERENCES students(id) ON DELETE CASCADE,
+      degree_id TEXT NOT NULL DEFAULT 'btech_cse',
+      year INTEGER NOT NULL DEFAULT 1,
+      semester INTEGER NOT NULL DEFAULT 1,
+      interests TEXT NOT NULL DEFAULT '[]',
+      goal TEXT NOT NULL DEFAULT 'exploring',
+      weekly_minutes INTEGER NOT NULL DEFAULT 300,
+      updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS student_settings (
+      student_id TEXT PRIMARY KEY REFERENCES students(id) ON DELETE CASCADE,
+      show_public_profile INTEGER NOT NULL DEFAULT 1,
+      daily_join_limit INTEGER NOT NULL DEFAULT 5 CHECK (daily_join_limit BETWEEN 1 AND 10),
+      analytics_opt_in INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS student_blocks (
+      blocker_student_id TEXT NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+      blocked_student_id TEXT NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY (blocker_student_id, blocked_student_id),
+      CHECK (blocker_student_id <> blocked_student_id)
+    );
+    CREATE TABLE IF NOT EXISTS student_safety_reports (
+      id TEXT PRIMARY KEY,
+      reporter_student_id TEXT NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+      reported_student_id TEXT REFERENCES students(id) ON DELETE SET NULL,
+      squad_id TEXT REFERENCES squad_posts(id) ON DELETE SET NULL,
+      reason TEXT NOT NULL,
+      details TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'open',
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS anonymous_usage_events (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      event_name TEXT NOT NULL,
+      area TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS student_saved_items (
+      student_id TEXT NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+      kind TEXT NOT NULL CHECK (kind IN ('event','opportunity','project')),
+      item_id TEXT NOT NULL,
+      saved_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY (student_id, kind, item_id)
+    );
+    CREATE TABLE IF NOT EXISTS student_task_progress (
+      student_id TEXT NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+      task_id TEXT NOT NULL,
+      completed INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY (student_id, task_id)
+    );
+    CREATE TABLE IF NOT EXISTS student_roadmap_nodes (
+      student_id TEXT NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+      roadmap_id TEXT NOT NULL,
+      node_id TEXT NOT NULL,
+      status TEXT NOT NULL CHECK(status IN ('not_started','learning','completed','skipped')),
+      updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY(student_id,roadmap_id,node_id)
+    );
+    CREATE TABLE IF NOT EXISTS student_roadmap_settings (
+      student_id TEXT PRIMARY KEY REFERENCES students(id) ON DELETE CASCADE,
+      active_roadmap TEXT NOT NULL,
+      weekly_minutes INTEGER NOT NULL DEFAULT 300,
+      focus_json TEXT NOT NULL DEFAULT '{}'
+    );
+    CREATE TABLE IF NOT EXISTS student_tracker_items (
+      id TEXT PRIMARY KEY,
+      student_id TEXT NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+      kind TEXT NOT NULL CHECK (kind IN ('project','application','interview','resume')),
+      title TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'Planned',
+      due_date TEXT,
+      notes TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS listing_reports (
+      id TEXT PRIMARY KEY,
+      listing_kind TEXT NOT NULL,
+      listing_id TEXT NOT NULL,
+      reason TEXT NOT NULL,
+      details TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      status TEXT NOT NULL DEFAULT 'open',
+      reviewed_at TEXT,
+      reviewer_note TEXT NOT NULL DEFAULT ''
+    );
+    CREATE TABLE IF NOT EXISTS squad_join_requests (
+      id TEXT PRIMARY KEY,
+      squad_id TEXT NOT NULL REFERENCES squad_posts(id) ON DELETE CASCADE,
+      student_id TEXT NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+      message TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'pending',
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE(squad_id, student_id)
+    );
   `);
+  const ensureColumn=(table:string,column:string,definition:string)=>{
+    const columns=db.prepare(`PRAGMA table_info(${table})`).all() as any[];
+    if(!columns.some(row=>row.name===column))db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  };
+  ensureColumn('squad_posts','owner_student_id','TEXT REFERENCES students(id) ON DELETE SET NULL');
+  ensureColumn('events','last_verified_at','TEXT');
+  ensureColumn('events','verification_note',"TEXT NOT NULL DEFAULT ''");
+  ensureColumn('events','verification_source_url','TEXT');
+  ensureColumn('opportunities','last_verified_at','TEXT');
+  ensureColumn('opportunities','verification_note',"TEXT NOT NULL DEFAULT ''");
+  ensureColumn('opportunities','verification_source_url','TEXT');
+  ensureColumn('listing_reports','status',"TEXT NOT NULL DEFAULT 'open'");
+  ensureColumn('listing_reports','reviewed_at','TEXT');
+  ensureColumn('listing_reports','reviewer_note',"TEXT NOT NULL DEFAULT ''");
+}
+
+// Consistent point-in-time copy of the live database. Copying the .db file while the server is
+// writing can produce a torn/corrupt backup; VACUUM INTO is the safe way to snapshot SQLite.
+export function snapshotTo(destPath: string): void {
+  getDb().exec(`VACUUM INTO '${destPath.replace(/'/g, "''")}'`);
 }
 
 export function getDb(): DatabaseSync {
@@ -164,6 +299,9 @@ export interface EventItem {
   tags: string[];
   note: string;
   url: string;
+  last_verified_at?: string | null;
+  verification_note?: string;
+  verification_source_url?: string | null;
 }
 
 export function getAllEvents(): EventItem[] {
@@ -186,7 +324,10 @@ export function getAllEvents(): EventItem[] {
       end: r.end_date,
       tags,
       note: r.note || '',
-      url: r.url || '#'
+      url: r.url || '#',
+      last_verified_at: r.last_verified_at || null,
+      verification_note: r.verification_note || '',
+      verification_source_url: r.verification_source_url || null
     };
   });
 }
@@ -233,13 +374,15 @@ export function getSavedEventIds(): string[] {
   return rows.map((r) => r.event_id);
 }
 
-export function toggleSavedEvent(eventId: string): boolean {
+// Returns null when the event does not exist (saving would violate the foreign key and crash with a 500)
+export function toggleSavedEvent(eventId: string): boolean | null {
   const db = getDb();
   const existing = db.prepare('SELECT event_id FROM saved_events WHERE event_id = ?').get(eventId);
   if (existing) {
     db.prepare('DELETE FROM saved_events WHERE event_id = ?').run(eventId);
     return false;
   } else {
+    if (!db.prepare('SELECT 1 FROM events WHERE id = ?').get(eventId)) return null;
     db.prepare('INSERT INTO saved_events (event_id) VALUES (?)').run(eventId);
     return true;
   }
@@ -263,6 +406,9 @@ export interface SquadPost {
   contact_value: string;
   status: string;
   created_at: string;
+  is_mine?: boolean;
+  owner_student_id?: string | null;
+  identity_visible?: boolean;
 }
 
 export function getAllSquads(roleFilter?: string | null, hackathonFilter?: string | null): SquadPost[] {
@@ -312,8 +458,10 @@ export function getAllSquads(roleFilter?: string | null, hackathonFilter?: strin
       team_size: r.team_size,
       tech_stack: techStack,
       description: r.description,
-      contact_type: r.contact_type,
-      contact_value: r.contact_value,
+      contact_type: '',
+      contact_value: '',
+      owner_student_id: r.owner_student_id || null,
+      identity_visible: r.owner_student_id ? getStudentSettings(r.owner_student_id).show_public_profile : true,
       status: r.status,
       created_at: r.created_at
     });
@@ -332,8 +480,8 @@ export function addSquadPost(data: any): string {
     INSERT INTO squad_posts (
       id, hackathon_id, hackathon_name, project_title, leader_name,
       leader_college, roles_needed, current_members, team_size,
-      tech_stack, description, contact_type, contact_value, status
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      tech_stack, description, contact_type, contact_value, status, owner_student_id
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     postId,
     data.hackathon_id || '',
@@ -348,20 +496,50 @@ export function addSquadPost(data: any): string {
     data.description || '',
     data.contact_type || 'Discord',
     data.contact_value || '',
-    data.status || 'Open'
+    data.status || 'Open',
+    data.owner_student_id || null
   );
 
   return postId;
 }
 
-export function toggleSquadStatus(squadId: string): string | null {
+export function toggleSquadStatus(squadId: string, ownerStudentId: string): string | null {
   const db = getDb();
-  const row = db.prepare('SELECT status FROM squad_posts WHERE id = ?').get(squadId) as any;
+  const row = db.prepare('SELECT status,current_members,team_size FROM squad_posts WHERE id = ? AND owner_student_id = ?').get(squadId,ownerStudentId) as any;
   if (!row) return null;
 
+  if(row.status!=='Open'&&row.current_members>=row.team_size)return null;
   const newStatus = row.status === 'Open' ? 'Filled' : 'Open';
   db.prepare('UPDATE squad_posts SET status = ? WHERE id = ?').run(newStatus, squadId);
   return newStatus;
+}
+
+export function requestSquadJoin(squadId:string,studentId:string,message:string):string|null {
+ const db=getDb();
+ const squad=db.prepare("SELECT status,current_members,team_size,owner_student_id FROM squad_posts WHERE id=?").get(squadId) as any;
+ if(!squad||squad.status!=='Open'||squad.current_members>=squad.team_size||squad.owner_student_id===studentId)return null;
+ if(squad.owner_student_id&&isStudentBlockedBetween(studentId,squad.owner_student_id))return null;
+ const id=`join-${crypto.randomUUID()}`;
+ try{db.prepare("INSERT INTO squad_join_requests(id,squad_id,student_id,message) VALUES(?,?,?,?)").run(id,squadId,studentId,message);return id;}catch{return null;}
+}
+export function listStudentSquadRequests(studentId:string):any[] {
+ return getDb().prepare(`SELECT jr.id,jr.squad_id,jr.student_id,jr.message,jr.status,jr.created_at,
+  sp.project_title,sp.hackathon_name,sp.owner_student_id,sp.status AS squad_status,s.display_name,s.email
+  FROM squad_join_requests jr JOIN squad_posts sp ON sp.id=jr.squad_id JOIN students s ON s.id=jr.student_id
+  WHERE jr.student_id=? OR sp.owner_student_id=? ORDER BY jr.created_at DESC`).all(studentId,studentId) as any[];
+}
+export function decideSquadJoinRequest(requestId:string,ownerId:string,decision:'accepted'|'declined'):any|null {
+ const db=getDb();
+ const row=db.prepare(`SELECT jr.id,jr.squad_id,jr.status,sp.current_members,sp.team_size,sp.status AS squad_status
+  FROM squad_join_requests jr JOIN squad_posts sp ON sp.id=jr.squad_id WHERE jr.id=? AND sp.owner_student_id=?`).get(requestId,ownerId) as any;
+ if(!row||row.status!=='pending')return null;
+ if(decision==='accepted'&&(row.squad_status!=='Open'||row.current_members>=row.team_size))return null;
+ db.prepare("UPDATE squad_join_requests SET status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?").run(decision,requestId);
+ if(decision==='accepted'){
+  const count=row.current_members+1;
+  db.prepare("UPDATE squad_posts SET current_members=?,status=? WHERE id=?").run(count,count>=row.team_size?'Filled':'Open',row.squad_id);
+ }
+ return {id:requestId,status:decision};
 }
 
 // --- Opportunities Operations ---
@@ -383,6 +561,9 @@ export interface OpportunityItem {
   status: string;
   featured: number;
   created_at: string;
+  last_verified_at?: string | null;
+  verification_note?: string;
+  verification_source_url?: string | null;
   title?: string;
   type?: string;
   category?: string;
@@ -423,7 +604,9 @@ export function getAllOpportunities(
   searchQuery?: string | null
 ): OpportunityItem[] {
   const db = getDb();
-  let query = 'SELECT * FROM opportunities WHERE 1=1';
+  // The public board only shows active opportunities with a recent verification.
+  // User submitted cards remain private to admins until an official source is checked.
+  let query = "SELECT * FROM opportunities WHERE status='Active' AND last_verified_at IS NOT NULL AND last_verified_at >= datetime('now','-30 days')";
   const params: string[] = [];
 
   if (typeFilter && typeFilter !== 'all') {
@@ -505,13 +688,14 @@ export function getSavedOpportunities(): string[] {
   return rows.map((r) => r.opportunity_id);
 }
 
-export function toggleSavedOpportunity(oppId: string): boolean {
+export function toggleSavedOpportunity(oppId: string): boolean | null {
   const db = getDb();
   const existing = db.prepare('SELECT opportunity_id FROM saved_opportunities WHERE opportunity_id = ?').get(oppId);
   if (existing) {
     db.prepare('DELETE FROM saved_opportunities WHERE opportunity_id = ?').run(oppId);
     return false;
   } else {
+    if (!db.prepare('SELECT 1 FROM opportunities WHERE id = ?').get(oppId)) return null;
     db.prepare('INSERT INTO saved_opportunities (opportunity_id) VALUES (?)').run(oppId);
     return true;
   }
@@ -726,13 +910,14 @@ export function getSavedProjects(): string[] {
   return rows.map((r) => r.project_id);
 }
 
-export function toggleSavedProject(projectId: string): boolean {
+export function toggleSavedProject(projectId: string): boolean | null {
   const db = getDb();
   const existing = db.prepare('SELECT project_id FROM saved_projects WHERE project_id = ?').get(projectId);
   if (existing) {
     db.prepare('DELETE FROM saved_projects WHERE project_id = ?').run(projectId);
     return false;
   } else {
+    if (!db.prepare('SELECT 1 FROM projects WHERE id = ?').get(projectId)) return null;
     db.prepare('INSERT INTO saved_projects (project_id) VALUES (?)').run(projectId);
     return true;
   }
@@ -919,4 +1104,92 @@ export function getStats(degreeId = 'btech_cse') {
     progress_percent: overallStats.progress_percent,
     degree_id: degreeId
   };
+}
+
+
+// --- Student account operations ---
+export interface StudentPublic { id: string; email: string; display_name: string; }
+export function createStudent(email: string, displayName: string, passwordHash: string, passwordSalt: string): StudentPublic {
+  const db = getDb(); const id = `stu-${crypto.randomUUID()}`;
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare('INSERT INTO students (id,email,display_name,password_hash,password_salt) VALUES (?,?,?,?,?)').run(id,email,displayName,passwordHash,passwordSalt);
+    db.prepare('INSERT INTO student_profiles (student_id) VALUES (?)').run(id);
+    db.prepare('INSERT INTO student_settings (student_id) VALUES (?)').run(id);
+    db.exec('COMMIT');
+  } catch (error) { db.exec('ROLLBACK'); throw error; }
+  return {id,email,display_name:displayName};
+}
+export function getStudentByEmail(email: string): any { return getDb().prepare('SELECT * FROM students WHERE email = ? COLLATE NOCASE').get(email) || null; }
+export function getStudentPublic(id: string): StudentPublic | null {
+  const row=getDb().prepare('SELECT id,email,display_name FROM students WHERE id=?').get(id) as any;
+  if(row?.email?.endsWith('@phone.codemirchi.invalid'))row.email='';
+  return row || null;
+}
+export function createStudentSession(tokenHash: string, studentId: string, expiresAt: number): void {
+  getDb().prepare('INSERT INTO student_sessions(token_hash,student_id,expires_at) VALUES(?,?,?)').run(tokenHash,studentId,expiresAt);
+}
+export function getStudentForSession(tokenHash: string): StudentPublic | null {
+  const db=getDb(); const row=db.prepare(`SELECT s.id,s.email,s.display_name FROM student_sessions ss JOIN students s ON s.id=ss.student_id WHERE ss.token_hash=? AND ss.expires_at>?`).get(tokenHash,Date.now()) as any;
+  if (!row) db.prepare('DELETE FROM student_sessions WHERE token_hash=? OR expires_at<=?').run(tokenHash,Date.now());
+  if(row?.email?.endsWith('@phone.codemirchi.invalid'))row.email='';
+  return row || null;
+}
+export function deleteStudentSession(tokenHash: string): void { getDb().prepare('DELETE FROM student_sessions WHERE token_hash=?').run(tokenHash); }
+export function getStudentProfile(studentId: string): any { return getDb().prepare('SELECT degree_id,year,semester,interests,goal,weekly_minutes FROM student_profiles WHERE student_id=?').get(studentId) || null; }
+export function updateStudentName(studentId:string,name:string):StudentPublic|null { const db=getDb();db.prepare('UPDATE students SET display_name=? WHERE id=?').run(name,studentId);return getStudentPublic(studentId); }
+export function getStudentSettings(studentId:string):any {
+ const db=getDb();db.prepare('INSERT OR IGNORE INTO student_settings(student_id) VALUES(?)').run(studentId);
+ const row=db.prepare('SELECT show_public_profile,daily_join_limit,analytics_opt_in FROM student_settings WHERE student_id=?').get(studentId) as any;
+ return {show_public_profile:Boolean(row.show_public_profile),daily_join_limit:Number(row.daily_join_limit),analytics_opt_in:Boolean(row.analytics_opt_in)};
+}
+export function updateStudentSettings(studentId:string,settings:any):any {
+ getDb().prepare('INSERT INTO student_settings(student_id,show_public_profile,daily_join_limit,analytics_opt_in,updated_at) VALUES(?,?,?,?,CURRENT_TIMESTAMP) ON CONFLICT(student_id) DO UPDATE SET show_public_profile=excluded.show_public_profile,daily_join_limit=excluded.daily_join_limit,analytics_opt_in=excluded.analytics_opt_in,updated_at=CURRENT_TIMESTAMP').run(studentId,settings.show_public_profile?1:0,settings.daily_join_limit,settings.analytics_opt_in?1:0);
+ return getStudentSettings(studentId);
+}
+export function getStudentDataExport(studentId:string):any {
+ const db=getDb();
+ return {exported_at:new Date().toISOString(),account:getStudentPublic(studentId),profile:getStudentProfile(studentId),settings:getStudentSettings(studentId),learning_progress:db.prepare('SELECT roadmap_id,node_id,status,updated_at FROM student_roadmap_nodes WHERE student_id=?').all(studentId),learning_settings:db.prepare('SELECT active_roadmap,weekly_minutes,focus_json FROM student_roadmap_settings WHERE student_id=?').get(studentId)||null,progress:getStudentProgress(studentId),saved_items:getStudentSavedItems(studentId),tracker_items:listStudentTrackerItems(studentId),team_activity:listStudentSquadRequests(studentId).map(({email,...row}:any)=>row),blocked_students:listStudentBlocks(studentId),sign_in_methods:db.prepare('SELECT provider,label FROM auth_identities WHERE student_id=?').all(studentId),calendar:db.prepare('SELECT title,date,category,url,notes,reminder_days FROM student_calendar WHERE student_id=?').all(studentId),completed_projects:db.prepare('SELECT * FROM student_completed_projects WHERE student_id=?').all(studentId),work_drafts:db.prepare('SELECT resume_text,portfolio_fields FROM student_work_drafts WHERE student_id=?').get(studentId)||null};
+}
+export function deleteStudentAccount(studentId:string):boolean { const db=getDb();return Boolean(db.prepare('DELETE FROM students WHERE id=?').run(studentId).changes); }
+export function updateStudentProfile(studentId: string, profile: any): any {
+  const db=getDb();
+  db.prepare(`UPDATE student_profiles SET degree_id=?,year=?,semester=?,interests=?,goal=?,weekly_minutes=?,updated_at=CURRENT_TIMESTAMP WHERE student_id=?`).run(profile.degree_id,profile.year,profile.semester,JSON.stringify(profile.interests||[]),profile.goal,profile.weekly_minutes,studentId);
+  return getStudentProfile(studentId);
+}
+export function getStudentProgress(studentId: string): Record<string,boolean> {
+  const rows=getDb().prepare('SELECT task_id,completed FROM student_task_progress WHERE student_id=?').all(studentId) as any[];
+  return Object.fromEntries(rows.map(r=>[r.task_id,Boolean(r.completed)]));
+}
+export function setStudentTaskProgress(studentId: string, taskId: string, completed: boolean): void {
+  getDb().prepare(`INSERT INTO student_task_progress(student_id,task_id,completed) VALUES(?,?,?) ON CONFLICT(student_id,task_id) DO UPDATE SET completed=excluded.completed,updated_at=CURRENT_TIMESTAMP`).run(studentId,taskId,completed?1:0);
+}
+const STUDENT_ITEM_TABLES: Record<string,{table:string,column:string}>={event:{table:'events',column:'id'},opportunity:{table:'opportunities',column:'id'},project:{table:'projects',column:'id'}};
+export function getStudentSavedItems(studentId: string): Record<string,string[]> {
+  const rows=getDb().prepare('SELECT kind,item_id FROM student_saved_items WHERE student_id=? ORDER BY saved_at DESC').all(studentId) as any[];
+  return {event:rows.filter(r=>r.kind==='event').map(r=>r.item_id),opportunity:rows.filter(r=>r.kind==='opportunity').map(r=>r.item_id),project:rows.filter(r=>r.kind==='project').map(r=>r.item_id)};
+}
+export function toggleStudentSavedItem(studentId:string,kind:string,itemId:string): boolean|null {
+  const config=STUDENT_ITEM_TABLES[kind]; if(!config)return null; const db=getDb();
+  if(!db.prepare(`SELECT 1 FROM ${config.table} WHERE ${config.column}=?`).get(itemId))return null;
+  const exists=db.prepare('SELECT 1 FROM student_saved_items WHERE student_id=? AND kind=? AND item_id=?').get(studentId,kind,itemId);
+  if(exists){db.prepare('DELETE FROM student_saved_items WHERE student_id=? AND kind=? AND item_id=?').run(studentId,kind,itemId);return false;}
+  db.prepare('INSERT INTO student_saved_items(student_id,kind,item_id) VALUES(?,?,?)').run(studentId,kind,itemId);return true;
+}
+export function createStudentTrackerItem(studentId:string,item:any): string {
+ const id=`track-${crypto.randomUUID()}`; getDb().prepare('INSERT INTO student_tracker_items(id,student_id,kind,title,status,due_date,notes) VALUES(?,?,?,?,?,?,?)').run(id,studentId,item.kind,item.title,item.status||'Planned',item.due_date||null,item.notes||''); return id;
+}
+export function listStudentTrackerItems(studentId:string): any[] { return getDb().prepare('SELECT id,kind,title,status,due_date,notes,created_at FROM student_tracker_items WHERE student_id=? ORDER BY COALESCE(due_date,created_at),created_at DESC').all(studentId) as any[]; }
+export function listStudentBlocks(studentId:string):any[] {return getDb().prepare('SELECT b.blocked_student_id,s.display_name,b.created_at FROM student_blocks b JOIN students s ON s.id=b.blocked_student_id WHERE b.blocker_student_id=? ORDER BY b.created_at DESC').all(studentId) as any[];}
+export function addStudentBlock(blockerId:string,blockedId:string):boolean {if(blockerId===blockedId||!getStudentPublic(blockedId))return false;getDb().prepare('INSERT OR IGNORE INTO student_blocks(blocker_student_id,blocked_student_id) VALUES(?,?)').run(blockerId,blockedId);return true;}
+export function removeStudentBlock(blockerId:string,blockedId:string):boolean {return Boolean(getDb().prepare('DELETE FROM student_blocks WHERE blocker_student_id=? AND blocked_student_id=?').run(blockerId,blockedId).changes);}
+export function isStudentBlockedBetween(a:string,b:string):boolean {return Boolean(getDb().prepare('SELECT 1 FROM student_blocks WHERE (blocker_student_id=? AND blocked_student_id=?) OR (blocker_student_id=? AND blocked_student_id=?)').get(a,b,b,a));}
+export function countStudentJoinRequestsToday(studentId:string):number {return Number((getDb().prepare("SELECT COUNT(*) AS count FROM squad_join_requests WHERE student_id=? AND created_at>=date('now')").get(studentId) as any).count);}
+export function createStudentSafetyReport(reporterId:string,reportedId:string|null,squadId:string|null,reason:string,details:string):string {
+ const id=`safety-${crypto.randomUUID()}`;getDb().prepare('INSERT INTO student_safety_reports(id,reporter_student_id,reported_student_id,squad_id,reason,details) VALUES(?,?,?,?,?,?)').run(id,reporterId,reportedId,squadId,reason,details);return id;
+}
+export function recordAnonymousUsage(eventName:string,area:string):void {const db=getDb();db.prepare('INSERT INTO anonymous_usage_events(event_name,area) VALUES(?,?)').run(eventName,area);db.exec("DELETE FROM anonymous_usage_events WHERE created_at<datetime('now','-90 days')");}
+export function getAnonymousUsageSummary():any[] {return getDb().prepare("SELECT area,event_name,COUNT(*) AS total,MAX(created_at) AS last_seen FROM anonymous_usage_events WHERE created_at>=datetime('now','-30 days') GROUP BY area,event_name ORDER BY total DESC,area").all() as any[];}
+export function reportListing(kind:string,id:string,reason:string,details:string): string {
+ const reportId=`report-${crypto.randomUUID()}`; getDb().prepare('INSERT INTO listing_reports(id,listing_kind,listing_id,reason,details) VALUES(?,?,?,?,?)').run(reportId,kind,id,reason,details); return reportId;
 }

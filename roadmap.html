@@ -916,9 +916,10 @@
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
   <!-- Embedded fallback offline data for zero-latency instant rendering -->
-  <script src="roadmaps_data.js"></script>
 
-  <script>
+
+  <script type="module">
+    import { defaultDegrees, defaultRoadmaps } from "./roadmaps_data.js";
     // State management
     let degrees = typeof defaultDegrees !== "undefined" ? defaultDegrees : [];
     let currentDegreeId = "btech_cse";

@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { snapshotTo } from './db.js';
 
 const DB_FILE = path.resolve(process.cwd(), 'launchpad.db');
 const BACKUPS_DIR = path.resolve(process.cwd(), 'backups');
@@ -50,7 +51,8 @@ export function createBackup(): {
   const backupFilepath = path.join(BACKUPS_DIR, backupFilename);
 
   try {
-    fs.copyFileSync(DB_FILE, backupFilepath);
+    if (fs.existsSync(backupFilepath)) fs.unlinkSync(backupFilepath); // VACUUM INTO refuses to overwrite
+    snapshotTo(backupFilepath);
     const stat = fs.statSync(backupFilepath);
 
     rotateBackups(10);
