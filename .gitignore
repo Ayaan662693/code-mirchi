@@ -17,3 +17,7 @@ backups/
 *.log
 .DS_Store
 coverage/
+
+# Private administrator enrollment and recovery material
+private/
+*.bundle

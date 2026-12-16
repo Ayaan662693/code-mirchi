@@ -16,16 +16,15 @@ npm run dev
 
 Open `http://localhost:3000`. The app uses `PORT` if configured, otherwise port 3000. `.env` is read by the server at startup and is ignored by Git. Set a long random `ADMIN_API_KEY` in your environment settings or private `.env`; never commit it. Databases, backups, and credentials are excluded from source control.
 
-### Sign-in providers
+### Sign-in and administrator access
 
-Email and password accounts work with no third-party setup. Google and phone OTP are optional server-side integrations:
+Google is the only student sign-in method for this launch. Password and phone sign-in are disabled on the server. Use a matching Gmail or Google Workspace address to migrate existing progress. Other legacy addresses need a separate ownership review. Google must confirm email ownership before any student session is issued.
 
-- Set `PUBLIC_ORIGIN` to the exact public origin, such as `https://codemirchi.example`.
-- For Google, create a Web application OAuth client, add `${PUBLIC_ORIGIN}/api/auth/google/callback` as an authorised redirect URI, and set `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`.
-- For phone OTP, create a Twilio Verify Service and set `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, and `TWILIO_VERIFY_SERVICE_SID`. Keep these values in the server environment.
-- Add a long random `ADMIN_API_KEY`. Admin access is available from My account → Admin and expires after four hours.
+Set `PUBLIC_ORIGIN` to the exact website origin, register `${PUBLIC_ORIGIN}/api/auth/google/callback` in your Google Web OAuth client, and configure `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` privately.
 
-The account screen reports provider readiness. A missing provider configuration fails closed and leaves email sign-in available; it never pretends that Google or SMS verification succeeded.
+Run `npm run admin:setup` and enroll the generated private QR code in your authenticator app. My account → Admin requires the administrator key plus a fresh authenticator code. Admin sessions expire after one hour. No endpoint accepts the old key-only shortcut.
+
+See [security and launch configuration](docs/security-launch.md). Run `npm run launch:check` before production. The SQLite backend requires persistent storage; Vercel needs the external database migration or a separate persistent API host before launch.
 
 ### Workspace features
 
@@ -33,7 +32,7 @@ Signed-in students have a personalized dashboard, a private calendar, and a My p
 
 ## Student features
 
-- Create a student account or use a local browser profile.
+- Sign in with a Google-verified account or use a local browser profile.
 - Save degree, year, semester, interests, target role, and weekly time budget.
 - Track roadmap tasks, bookmarks, and practical next steps for projects, applications, interview prep, and resume updates.
 - Browse hackathons, internship listings, team posts, project ideas, and learning resources.
@@ -66,7 +65,9 @@ Existing degree task IDs are preserved; completion is shared with the classic se
 - `npm run build` bundles the server.
 - `npm start` runs the built server.
 - `npm run lint` checks TypeScript types.
-- `npm test` runs account and roadmap integration tests against temporary databases.
+- `npm test` runs account, roadmap, and full-server security tests against temporary databases.
+- `npm run admin:setup` prepares private authenticator enrollment.
+- `npm run launch:check` checks production settings and administrator enrollment.
 
 ## Code Mirchi 2.0 status
 
@@ -82,10 +83,12 @@ The 2.0 feature set includes student accounts, private profile/progress/bookmark
 
 Team posts now belong to the signed-in student who created them. Other students can send a private join request with a short skills note; the post owner can accept or decline it. Accepting checks remaining capacity and updates the member count. Older posts created before accounts have no owner, so they remain visible as legacy posts but cannot accept requests; owners should repost them from an account.
 
-Students can report expired or incorrect opportunities and events, or old team posts. Reports are stored for an administrator to review. With `ADMIN_API_KEY` configured, administrators can:
+Students can report expired or incorrect opportunities and events, or old team posts. Reports are stored for an administrator to review. After signing in with the administrator key and authenticator code, administrators can:
 
-- `GET /api/admin/listing-reports?status=open` with an `x-admin-key` header.
+- `GET /api/admin/listing-reports?status=open` using the authenticated admin session cookie.
 - `PATCH /api/admin/listing-reports/:reportId` with `{ "status": "actioned", "reviewer_note": "..." }` to record review.
 - `POST /api/admin/listings/opportunity/:id/verify` or `/api/admin/listings/event/:id/verify` with `{ "verification_note": "Checked against the official listing" }` to record a verification date.
 
 Only use the verify action after checking the official source. Listings with no recorded review show “Last verified: Not recorded.” Verification actions and reports are not automatic.
+
+Only administrators can publish public events, opportunities, and project blueprints. Student project tracking and team posts remain account-owned.

@@ -1,12 +1,13 @@
 import type { Express, Request, Response, NextFunction } from 'express';
 import crypto from 'node:crypto';
 import * as db from './db.js';
+import {constantEqual, consumeAdminCode, adminFingerprint, secureCookie} from './security.js';
 
 const hash = (s: string) => crypto.createHash('sha256').update(s).digest('hex');
 const token = () => crypto.randomBytes(32).toString('base64url');
 const cookie = (req: Request, name: string) => String(req.headers.cookie || '').split(';').map(x=>x.trim()).find(x=>x.startsWith(name+'='))?.slice(name.length+1) || '';
 function setCookie(req: Request, res: Response, name: string, value: string, seconds: number) {
-  res.append('Set-Cookie', `${name}=${value}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${seconds}${req.secure?'; Secure':''}`);
+  res.append('Set-Cookie', `${name}=${value}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${seconds}${secureCookie(req)?'; Secure':''}`);
 }
 export function sameOrigin(req: Request, res: Response, next: NextFunction) {
   if (['GET','HEAD','OPTIONS'].includes(req.method)) return next();
@@ -39,11 +40,12 @@ function schema() {
       student_id TEXT PRIMARY KEY REFERENCES students(id) ON DELETE CASCADE,
       resume_text TEXT NOT NULL DEFAULT '', portfolio_fields TEXT NOT NULL DEFAULT '{}', updated_at TEXT DEFAULT CURRENT_TIMESTAMP);
   `);
+  if(!(db.getDb().prepare('PRAGMA table_info(admin_sessions)').all() as any[]).some(c=>c.name==='mfa'))db.getDb().exec('ALTER TABLE admin_sessions ADD COLUMN mfa INTEGER NOT NULL DEFAULT 0');
 }
 export function hasAdminSession(req: Request, key: string): boolean {
   const t = cookie(req,'cm_admin');
-  if(!t) return false;
-  return Boolean(db.getDb().prepare('SELECT 1 FROM admin_sessions WHERE hash=? AND key_fingerprint=? AND expires_at>?').get(hash(t),hash(key),Date.now()));
+  if(!t||!process.env.ADMIN_TOTP_SECRET) return false;
+  return Boolean(db.getDb().prepare('SELECT 1 FROM admin_sessions WHERE hash=? AND key_fingerprint=? AND mfa=1 AND expires_at>?').get(hash(t),adminFingerprint(key),Date.now()));
 }
 const trim = (s: unknown, max=200) => String(s || '').trim().slice(0,max);
 export function validDate(value: string): boolean {
@@ -52,12 +54,6 @@ export function validDate(value: string): boolean {
 function safeUrl(value: unknown): string {
   const s=trim(value,1000); if(!s)return '';
   const u=new URL(s); if(u.protocol!=='https:')throw new Error('Links must start with https://.'); return u.href;
-}
-function limitKey(key:string,max:number,seconds:number):boolean {
-  const d=db.getDb(),now=Date.now();
-  d.prepare('DELETE FROM auth_throttles WHERE expires_at<?').run(now);
-  d.prepare('INSERT INTO auth_throttles(key,count,expires_at) VALUES(?,1,?) ON CONFLICT(key) DO UPDATE SET count=count+1').run(hash(key),now+seconds*1000);
-  return Number((d.prepare('SELECT count FROM auth_throttles WHERE key=?').get(hash(key)) as any).count)<=max;
 }
 export function calendarItems(studentId:string): any[] {
   const d=db.getDb();
@@ -95,26 +91,36 @@ export function installWorkspace(app:Express, deps:Dependencies) {
   const d=db.getDb();
   const studentOnly=(req:Request,res:Response,next:NextFunction)=>{const s=currentStudent(req);if(!s){res.status(401).json({error:'Sign in to use your private workspace.'});return;}res.locals.student=s;next();};
   const googleReady=()=>Boolean(process.env.GOOGLE_CLIENT_ID&&process.env.GOOGLE_CLIENT_SECRET&&process.env.PUBLIC_ORIGIN);
-  const phoneReady=()=>Boolean(process.env.TWILIO_ACCOUNT_SID&&process.env.TWILIO_AUTH_TOKEN&&process.env.TWILIO_VERIFY_SERVICE_SID);
   const asyncRoute=(fn:(req:Request,res:Response)=>Promise<void>)=>(req:Request,res:Response,next:NextFunction)=>{fn(req,res).catch(next);};
-  const success=(s:db.StudentPublic,req:Request,res:Response)=>{startStudentSession(s,req,res);res.json({student:db.getStudentPublic(s.id),profile:db.getStudentProfile(s.id),progress:db.getStudentProgress(s.id)});};
-  function identity(provider:string,subject:string,label:string,name:string,linkId:string|null):db.StudentPublic {
-    const known=d.prepare('SELECT student_id FROM auth_identities WHERE provider=? AND subject=?').get(provider,subject) as any;
-    if(known){if(linkId&&known.student_id!==linkId)throw new Error('This sign-in method belongs to another account.');return db.getStudentPublic(known.student_id)!;}
-    if(linkId&&d.prepare('SELECT 1 FROM auth_identities WHERE student_id=? AND provider=?').get(linkId,provider))throw new Error('This account already has that sign-in method connected.');
-    if(!linkId&&provider==='google'&&db.getStudentByEmail(label))throw new Error('Sign in with your existing email and password first, then connect Google from My account.');
-    let s=linkId?db.getStudentPublic(linkId):null;
-    if(!s){
-      const email=provider==='google'?label:`${crypto.randomUUID()}@phone.codemirchi.invalid`;
-      s=db.createStudent(email,name||'Student','!external','');
-    }
-    d.prepare('INSERT INTO auth_identities(provider,subject,student_id,label) VALUES(?,?,?,?)').run(provider,subject,s.id,label);
-    return s;
+  function identity(subject:string,email:string,name:string,hostedDomain?:string):db.StudentPublic {
+    // Only reached after signature, issuer, audience, nonce and email_verified checks.
+    // Password/phone login is disabled. Matching verified Google email safely claims
+    // an existing password account, preserving its data and revoking legacy sessions.
+    d.exec('BEGIN IMMEDIATE');
+    try{
+      const known=d.prepare("SELECT student_id FROM auth_identities WHERE provider='google' AND subject=?").get(subject) as any;
+      let student=known?db.getStudentPublic(known.student_id):db.getStudentByEmail(email);
+      if(student&&student.email.toLowerCase()!==email)throw new Error('Google email changed. Contact the administrator.');
+      // Third-party mailbox ownership can change after Google initially verifies it.
+      if(student&&!known&&!email.endsWith('@gmail.com')&&!(typeof hostedDomain==='string'&&hostedDomain.trim()))throw new Error('Account migration requires verified mailbox ownership.');
+      if(student&&!known&&d.prepare("SELECT 1 FROM auth_identities WHERE provider='google' AND student_id=?").get(student.id))throw new Error('This account is connected to another Google identity.');
+      if(!student){
+        // createStudent owns a transaction, so complete this transaction first.
+        d.exec('COMMIT');student=db.createStudent(email,name||'Student','!external','');d.exec('BEGIN IMMEDIATE');
+      }
+      if(!known){
+        d.prepare("INSERT INTO auth_identities(provider,subject,student_id,label) VALUES('google',?,?,?)").run(subject,student.id,email);
+        d.prepare('DELETE FROM student_sessions WHERE student_id=?').run(student.id);
+      }
+      d.prepare("UPDATE students SET email_verified_at=COALESCE(email_verified_at,CURRENT_TIMESTAMP),password_hash='!external',password_salt='' WHERE id=?").run(student.id);
+      d.exec('COMMIT');return db.getStudentPublic(student.id)!;
+    }catch(error){if(d.isTransaction)d.exec('ROLLBACK');throw error;}
   }
-  app.get('/api/auth/providers',(_req,res)=>res.json({google:googleReady(),phone:phoneReady(),admin:Boolean(process.env.ADMIN_API_KEY)}));
+  app.get('/api/auth/providers',(_req,res)=>res.json({google:googleReady(),phone:false,email:false,admin:Boolean(process.env.ADMIN_API_KEY&&process.env.ADMIN_TOTP_SECRET)}));
+  app.post(['/api/auth/phone/start','/api/auth/phone/check'],(_req,res)=>res.status(410).json({error:'Use Continue with Google. Phone sign-in is disabled.'}));
   app.get('/api/auth/methods',studentOnly,(req,res)=>{
-    const s=res.locals.student,row=d.prepare('SELECT password_hash FROM students WHERE id=?').get(s.id) as any;
-    res.json({password:row.password_hash!=='!external',identities:d.prepare('SELECT provider,label FROM auth_identities WHERE student_id=?').all(s.id)});
+    const s=res.locals.student;
+    res.json({password:false,identities:d.prepare('SELECT provider,label FROM auth_identities WHERE student_id=?').all(s.id)});
   });
   app.get('/api/auth/google/start',rateLimit(15,60),(req,res)=>{
     if(!googleReady()){res.redirect('/?auth_error=google_unavailable');return;}
@@ -139,57 +145,23 @@ export function installWorkspace(app:Express, deps:Dependencies) {
       const response=await fetch('https://oauth2.googleapis.com/token',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams({code:trim(req.query.code,4096),client_id:process.env.GOOGLE_CLIENT_ID!,client_secret:process.env.GOOGLE_CLIENT_SECRET!,redirect_uri:process.env.PUBLIC_ORIGIN!+'/api/auth/google/callback',grant_type:'authorization_code',code_verifier:data.verifier}),signal:AbortSignal.timeout(10000)});
       const result:any=await response.json();if(!response.ok||!result.id_token)throw new Error('provider');
       const claims=await verifyGoogleToken(result.id_token,process.env.GOOGLE_CLIENT_ID!,data.nonce);
-      const s=identity('google',claims.sub,claims.email.toLowerCase(),trim(claims.name,60)||'Student',data.linkId);
+      const s=identity(claims.sub,claims.email.toLowerCase(),trim(claims.name,60)||'Student',claims.hd);
       startStudentSession(s,req,res);res.redirect('/?auth_success=google');
     }catch(error){const msg=String((error as Error).message);res.redirect('/?auth_error='+ (msg.startsWith('Sign in with')?'existing_account':msg.includes('another account')?'already_linked':'google_failed'));}
   }));
-  async function twilio(action:string,params:Record<string,string>) {
-    const response=await fetch(`https://verify.twilio.com/v2/Services/${process.env.TWILIO_VERIFY_SERVICE_SID}/${action}`,{method:'POST',headers:{Authorization:'Basic '+Buffer.from(`${process.env.TWILIO_ACCOUNT_SID}:${process.env.TWILIO_AUTH_TOKEN}`).toString('base64'),'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams(params),signal:AbortSignal.timeout(10000)});
-    const result:any=await response.json();if(!response.ok)throw new Error('Could not verify this phone. Check the number or try again later.');return result;
-  }
-  app.post('/api/auth/phone/start',rateLimit(5,600),asyncRoute(async(req,res)=>{
-    if(!phoneReady()){res.status(503).json({error:'Phone sign-in is not available yet. Use email to continue.'});return;}
-    const phone=trim(req.body?.phone,20),name=trim(req.body?.name,60),linkId=req.body?.link===true?currentStudent(req)?.id:null;
-    if(!/^\+[1-9]\d{7,14}$/.test(phone)){res.status(400).json({error:'Use an international phone number, for example +919876543210.'});return;}
-    if(req.body?.link===true&&!linkId){res.status(401).json({error:'Sign in before connecting a phone number.'});return;}
-    if(!limitKey('send:'+phone,3,600)||!limitKey('daily-sms',Number(process.env.SMS_DAILY_LIMIT)||50,86400)){res.status(429).json({error:'SMS limit reached. Please wait before requesting another code.'});return;}
-    try{
-      await twilio('Verifications',{To:phone,Channel:'sms'});
-      const challenge=token();
-      d.prepare('DELETE FROM auth_challenges WHERE expires_at<? OR hash=?').run(Date.now(),hash(cookie(req,'cm_phone')));
-      d.prepare('INSERT INTO auth_challenges VALUES(?,?,?,?)').run(hash(challenge),'phone',JSON.stringify({phone,name,linkId:linkId||null,attempts:0}),Date.now()+600000);
-      setCookie(req,res,'cm_phone',challenge,600);res.json({sent:true,retry_after_seconds:60});
-    }catch{res.status(502).json({error:'The SMS could not be sent. Check the number and try again later.'});}
-  }));
-  app.post('/api/auth/phone/check',rateLimit(10,600),asyncRoute(async(req,res)=>{
-    if(!phoneReady()){res.status(503).json({error:'Phone sign-in is not available yet.'});return;}
-    const challengeHash=hash(cookie(req,'cm_phone')),row=d.prepare("SELECT * FROM auth_challenges WHERE hash=? AND kind='phone' AND expires_at>?").get(challengeHash,Date.now()) as any;
-    if(!row){res.status(400).json({error:'Request a new code first.'});return;}
-    const data=JSON.parse(row.data),code=trim(req.body?.code,12);
-    if(!/^\d{6}$/.test(code)){res.status(400).json({error:'Enter the six-digit SMS code.'});return;}
-    if(data.linkId&&currentStudent(req)?.id!==data.linkId){res.status(401).json({error:'Sign in again before connecting this number.'});return;}
-    data.attempts++;d.prepare('UPDATE auth_challenges SET data=? WHERE hash=?').run(JSON.stringify(data),challengeHash);
-    if(data.attempts>5){d.prepare('DELETE FROM auth_challenges WHERE hash=?').run(challengeHash);res.status(429).json({error:'Too many attempts. Request a new code.'});return;}
-    try{
-      const result=await twilio('VerificationCheck',{To:data.phone,Code:code});
-      if(result.status!=='approved'){res.status(401).json({error:'That code is incorrect or expired.'});return;}
-      // Consume only once, including concurrent successful provider responses.
-      if(!d.prepare('DELETE FROM auth_challenges WHERE hash=?').run(challengeHash).changes){res.status(409).json({error:'This code has already been used.'});return;}
-      const s=identity('phone',data.phone,data.phone,data.name,data.linkId);setCookie(req,res,'cm_phone','',0);success(s,req,res);
-    }catch(error){res.status(400).json({error:(error as Error).message});}
-  }));
   app.post('/api/auth/admin/login',rateLimit(5,600),(req,res)=>{
+    if(!process.env.ADMIN_API_KEY||!process.env.ADMIN_TOTP_SECRET){res.status(503).json({error:'Administrator access needs authenticator setup on the server.'});return;}
     const supplied=trim(req.body?.key,512);
-    if(!process.env.ADMIN_API_KEY||hash(supplied)!==hash(adminKey)){res.status(401).json({error:'The administrator key is incorrect.'});return;}
-    const t=token();d.prepare('DELETE FROM admin_sessions WHERE expires_at<? OR hash=?').run(Date.now(),hash(cookie(req,'cm_admin')));
-    d.prepare('INSERT INTO admin_sessions VALUES(?,?,?)').run(hash(t),hash(adminKey),Date.now()+4*3600000);
-    setCookie(req,res,'cm_admin',t,4*3600);res.json({authenticated:true});
+    if(!constantEqual(supplied,adminKey)||!consumeAdminCode(req.body?.code)){res.status(401).json({error:'The access key or authenticator code is incorrect, expired, or already used.'});return;}
+    const t=token();d.prepare('DELETE FROM admin_sessions WHERE expires_at<? OR hash=? OR mfa=0').run(Date.now(),hash(cookie(req,'cm_admin')));
+    d.prepare('INSERT INTO admin_sessions(hash,key_fingerprint,expires_at,mfa) VALUES(?,?,?,1)').run(hash(t),adminFingerprint(adminKey),Date.now()+3600000);
+    setCookie(req,res,'cm_admin',t,3600);res.json({authenticated:true});
   });
   app.get('/api/auth/admin/me',(req,res)=>res.json({authenticated:hasAdminSession(req,adminKey)}));
   app.post('/api/auth/admin/logout',(req,res)=>{d.prepare('DELETE FROM admin_sessions WHERE hash=?').run(hash(cookie(req,'cm_admin')));setCookie(req,res,'cm_admin','',0);res.json({success:true});});
   app.get('/api/admin/overview',requireAdmin,(_req,res)=>{
     const count=(sql:string)=>(d.prepare(sql).get() as any).n;
-    res.json({students:count('SELECT COUNT(*) n FROM students'),open_listing_reports:count("SELECT COUNT(*) n FROM listing_reports WHERE status='open'"),open_safety_reports:count("SELECT COUNT(*) n FROM student_safety_reports WHERE status='open'"),completed_projects:count('SELECT COUNT(*) n FROM student_completed_projects'),providers:{google:googleReady(),phone:phoneReady()},listings:[...(d.prepare("SELECT id,name AS title,'event' AS kind,url AS source_url,last_verified_at,end_date AS deadline FROM events ORDER BY start_date DESC LIMIT 100").all()),...(d.prepare("SELECT id,company || ' · ' || role_title AS title,'opportunity' AS kind,apply_url AS source_url,last_verified_at,deadline FROM opportunities ORDER BY created_at DESC LIMIT 100").all())]});
+    res.json({students:count('SELECT COUNT(*) n FROM students'),open_listing_reports:count("SELECT COUNT(*) n FROM listing_reports WHERE status='open'"),open_safety_reports:count("SELECT COUNT(*) n FROM student_safety_reports WHERE status='open'"),completed_projects:count('SELECT COUNT(*) n FROM student_completed_projects'),providers:{google:googleReady(),phone:false},listings:[...(d.prepare("SELECT id,name AS title,'event' AS kind,url AS source_url,last_verified_at,end_date AS deadline FROM events ORDER BY start_date DESC LIMIT 100").all()),...(d.prepare("SELECT id,company || ' · ' || role_title AS title,'opportunity' AS kind,apply_url AS source_url,last_verified_at,deadline FROM opportunities ORDER BY created_at DESC LIMIT 100").all())]});
   });
   app.get('/api/student/calendar',studentOnly,(_req,res)=>res.json({items:calendarItems(res.locals.student.id)}));
   app.get('/api/student/calendar.ics',studentOnly,(req,res)=>{

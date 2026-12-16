@@ -6863,25 +6863,7 @@
   </div>
 
 <div class="student-setup-backdrop account-backdrop" id="accountModal" role="dialog" aria-modal="true" aria-labelledby="accountModalTitle">
-  <form class="student-setup-dialog account-dialog" id="accountForm">
-    <button class="setup-close" type="button" data-action="close-account" aria-label="Close account dialog">×</button>
-    <span class="journey-eyebrow">Your Code Mirchi account</span>
-    <h2 id="accountModalTitle">Save your journey.</h2>
-    <p id="accountModalDescription">Create an account to keep your roadmap and bookmarks synced to your profile.</p>
-    <div class="account-mode-switch" role="group" aria-label="Account action">
-      <button type="button" class="active" data-account-mode="login">Sign in</button>
-      <button type="button" data-account-mode="register">Create account</button>
-    </div>
-    <div class="account-name-field" id="accountNameField" hidden>
-      <label for="accountName">Your name</label><input id="accountName" name="name" maxlength="60" autocomplete="name" />
-    </div>
-    <label for="accountEmail">Email address</label><input id="accountEmail" name="email" type="email" maxlength="254" autocomplete="email" required />
-    <label for="accountPassword">Password</label><input id="accountPassword" name="password" type="password" minlength="10" maxlength="200" autocomplete="current-password" required />
-    <button class="button setup-submit" id="accountSubmitBtn" type="submit">Sign in →</button>
-    <button class="account-logout" id="accountSettingsBtn" type="button" hidden>Privacy & account settings</button>
-    <button class="account-logout" id="accountLogoutBtn" type="button" hidden>Sign out</button>
-    <p class="account-privacy-note">Your password is stored as a salted hash. You can sign out on shared devices.</p>
-  </form>
+  <p>Loading secure sign-in…</p>
 </div>
 
 <div class="student-setup-backdrop" id="studentSettingsModal" role="dialog" aria-modal="true" aria-labelledby="studentSettingsTitle">
@@ -6898,7 +6880,7 @@
       <button class="button setup-submit" type="submit">Save privacy settings</button>
     </form>
     <h3 style="margin:22px 0 6px;font-size:16px;">Blocked students</h3><div id="blockedStudentsList" aria-live="polite"><p>No blocked students.</p></div>
-    <section class="danger-zone" aria-labelledby="deleteAccountTitle"><h3 id="deleteAccountTitle">Delete account</h3><p>This permanently removes your account, profile, saved items, roadmap progress, team requests, and private dashboard data.</p><form id="deleteAccountForm"><label for="deleteAccountPassword">Confirm your password</label><input id="deleteAccountPassword" name="password" type="password" autocomplete="current-password" required /><label for="deleteAccountConfirm">Type DELETE to confirm</label><input id="deleteAccountConfirm" name="confirmation" autocomplete="off" required /><button class="button setup-submit" type="submit">Permanently delete my account</button><p class="settings-error" id="deleteAccountError" hidden></p></form></section>
+    <section class="danger-zone" aria-labelledby="deleteAccountTitle"><h3 id="deleteAccountTitle">Delete account</h3><p>This permanently removes your account, profile, saved items, roadmap progress, team requests, and private dashboard data.</p><form id="deleteAccountForm"><p>Sign out and sign in with Google again before deleting your account. Then confirm within five minutes.</p><label for="deleteAccountConfirm">Type DELETE to confirm</label><input id="deleteAccountConfirm" name="confirmation" autocomplete="off" required /><button class="button setup-submit" type="submit">Permanently delete my account</button><p class="settings-error" id="deleteAccountError" hidden></p></form></section>
   </div>
 </div>
 
@@ -8448,7 +8430,6 @@
     let studentServerProgress={};
     let studentSavedItems={event:[],opportunity:[],project:[]};
     let studentSettings={show_public_profile:true,daily_join_limit:5,analytics_opt_in:false};
-    let accountMode="login";
     try{studentProfile=JSON.parse(localStorage.getItem(STUDENT_PROFILE_KEY)||"null");}catch(_){studentProfile=null;}
     function getStudentProgress(){try{return JSON.parse(localStorage.getItem(STUDENT_PROGRESS_KEY)||"{}");}catch(_){return {};}}
     function syncStudentDashboardAuthUI(){const gate=document.getElementById("trackerGate"),form=document.getElementById("trackerForm");if(!gate||!form)return;const signedIn=Boolean(studentAccount);gate.hidden=signedIn;form.hidden=!signedIn;}
@@ -8477,27 +8458,6 @@
     async function blockStudent(studentId){if(!studentAccount){openAccountModal();return;}try{const r=await fetch(`/api/student/blocks/${encodeURIComponent(studentId)}`,{method:"POST"}),d=await r.json();if(!r.ok)throw new Error(d.error||"Could not block this student.");showToast("Student blocked. Their posts and requests are hidden from you.");await fetchSquads();await loadSquadRequests();await loadStudentBlocks();}catch(err){showToast(err.message||"Could not block this student.");}}
     async function reportStudent(studentId,squadId){if(!studentAccount){openAccountModal();return;}const details=window.prompt("What should the Code Mirchi team review? (Optional)");if(details===null)return;try{const r=await fetch("/api/student/safety-reports",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({student_id:studentId,squad_id:squadId,reason:"safety_concern",details})}),d=await r.json();if(!r.ok)throw new Error(d.error||"Could not send the report.");showToast(d.message||"Report sent to the Code Mirchi team.");}catch(err){showToast(err.message||"Could not send the report.");}}
     function closeAccountModal(){const modal=document.getElementById("accountModal");if(modal){modal.classList.remove("open");syncDialogAccessibility(modal);}}
-    function setAccountMode(mode){accountMode=mode;const isRegister=mode==="register",modal=document.getElementById("accountModal");if(!modal)return;modal.querySelectorAll("[data-account-mode]").forEach(b=>b.classList.toggle("active",b.dataset.accountMode===mode));document.getElementById("accountNameField").hidden=!isRegister;document.getElementById("accountName").required=isRegister;document.getElementById("accountPassword").autocomplete=isRegister?"new-password":"current-password";document.getElementById("accountModalTitle").textContent=isRegister?"Create your account.":"Save your journey.";document.getElementById("accountSubmitBtn").textContent=isRegister?"Create account →":"Sign in →";}
-    async function submitAccountForm(form){
-      const submit=document.getElementById("accountSubmitBtn"),payload=Object.fromEntries(new FormData(form));submit.disabled=true;const error=form.querySelector("[data-form-message]");if(error)error.textContent="";
-      const localProfileBefore=studentProfile?{...studentProfile}:null,localProgressBefore=getStudentProgress(),localSavedBefore=readLocalSaved();
-      try{
-        const res=await fetch(accountMode==="register"?"/api/auth/register":"/api/auth/login",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)}),data=await res.json();
-        if(!res.ok)throw new Error(data.error||"Could not sign in.");
-        accountProfileFromServer(data);
-        if(accountMode==="register"&&localProfileBefore){
-          await fetch("/api/student/profile",{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify({degree_id:localProfileBefore.degree_id,year:localProfileBefore.year,semester:localProfileBefore.semester,goal:localProfileBefore.goal,interests:localProfileBefore.interests||[],weekly_minutes:localProfileBefore.weekly_minutes||300})});
-          const prefix=`${localProfileBefore.degree_id}:`;
-          for(const [key,completed] of Object.entries(localProgressBefore)){if(key.startsWith(prefix))await fetch(`/api/student/progress/${encodeURIComponent(key.slice(prefix.length))}`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({completed:Boolean(completed)})});}
-          for(const kind of ["event","opportunity","project"]){for(const id of localSavedBefore[kind]||[]){await fetch(`/api/student/saved/${kind}/${encodeURIComponent(id)}/toggle`,{method:"POST"});}}
-        }
-        await loadStudentAccount();
-        if(!studentAccount)throw new Error("Could not keep you signed in. Allow cookies for this site and try again.");
-        form.reset();workspace?.refresh();if(!await workspace?.afterEmailLogin())closeAccountModal();showToast("Your profile, bookmarks, and progress are now synced to your account.");
-      }catch(err){const error=form.querySelector("[data-form-message]");if(error)error.textContent=err.message||"Could not sign in.";showToast(err.message||"Could not sign in.");}
-      finally{submit.disabled=false;}
-    }
-
     async function logoutStudent(){await fetch("/api/auth/logout",{method:"POST"});studentAccount=null;studentSettings={show_public_profile:true,daily_join_limit:5,analytics_opt_in:false};studentTrackerItems=[];loadStudentTracker();studentProfile=null;studentServerProgress={};studentSavedItems={event:[],opportunity:[],project:[]};localStorage.removeItem(STUDENT_PROFILE_KEY);localStorage.removeItem(STUDENT_PROGRESS_KEY);setAccountButton();refreshRoadmapProgress();await loadStudentSaved();closeAccountModal();showToast("You have signed out.");}
     function applyStudentProgress(roadmap){if(!roadmap)return roadmap;const progress=getStudentProgress(),degreeId=roadmap.degree?.id||currentDegreeId;let total=0,done=0;for(const sem of (roadmap.semesters||[])){let semDone=0;for(const task of (sem.tasks||[])){task.completed=studentAccount?Boolean(studentServerProgress[task.id]):Boolean(progress[`${degreeId}:${task.id}`]);total++;if(task.completed)semDone++;}sem.completed_count=semDone;sem.tasks_count=(sem.tasks||[]).length;sem.progress_percent=sem.tasks_count?Math.round(semDone/sem.tasks_count*100):0;done+=semDone;}roadmap.overall_stats=roadmap.overall_stats||{};roadmap.overall_stats.total_tasks=total;roadmap.overall_stats.completed_tasks=done;roadmap.overall_stats.progress_percent=total?Math.round(done/total*100):0;if(roadmap.active_semester){const active=(roadmap.semesters||[]).find(x=>x.semester_number===roadmap.active_semester.semester_number);if(active)roadmap.active_semester=active;}return roadmap;}
     function renderStudentJourney(){
@@ -10070,6 +10030,7 @@
     }
 
     function openPostOppModal() {
+      if(!workspace?.requireAdmin())return;
       if (!postOppModal) return;
       postOppModal.classList.add("open");
       const compInput = document.getElementById("postOppCompany");
@@ -10444,6 +10405,7 @@
     }
 
     function openSubmitProjectModal() {
+      if(!workspace?.requireAdmin())return;
       if (!submitProjectModal) return;
       submitProjectModal.classList.add("open");
       const titleInput = document.getElementById("postProjTitle");
@@ -10461,6 +10423,7 @@
     const addEventForm = document.getElementById("addEventForm");
 
     function openModal() {
+      if(!workspace?.requireAdmin())return;
       if (!modal) return;
       modal.classList.add("open");
       const nameInput = document.getElementById("eventInputName");
@@ -10822,7 +10785,7 @@ Achievements: National Finalist, Smart India Hackathon 2024 • Top 1.5% in Leet
         if (!file.name.toLowerCase().endsWith(".pdf") || file.type && file.type !== "application/pdf") throw new Error("Choose a PDF file.");
         if (file.size > 10 * 1024 * 1024) throw new Error("This PDF is over 10 MB. Choose a smaller file.");
         status.textContent = "Reading PDF text in your browser…";
-        pdfDocument = await pdfjsLib.getDocument({ data: new Uint8Array(await file.arrayBuffer()) }).promise;
+        pdfDocument = await pdfjsLib.getDocument({ data: new Uint8Array(await file.arrayBuffer()), isEvalSupported: false }).promise;
         if (pdfDocument.numPages > 8) throw new Error("This PDF has more than 8 pages. Upload a shorter resume.");
         const pages = [];
         for (let pageNumber = 1; pageNumber <= pdfDocument.numPages; pageNumber++) {
@@ -11750,7 +11713,6 @@ Achievements: National Finalist, Smart India Hackathon 2024 • Top 1.5% in Leet
       const reportBtn=e.target.closest("[data-report-listing]");if(reportBtn){reportBtn.disabled=true;fetch("/api/listing-reports",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({kind:reportBtn.dataset.reportListing,id:reportBtn.dataset.reportId,reason:reportBtn.dataset.reportReason})}).then(async r=>{const d=await r.json();if(!r.ok)throw new Error(d.error||"Could not send report");showToast("Thanks — this listing was sent for review.");reportBtn.textContent="Report sent";}).catch(err=>{showToast(err.message||"Could not send report");reportBtn.disabled=false;});return;}
       if(e.target.closest("[data-action='open-account']")){openAccountModal();return;}
       if(e.target.closest("[data-action='close-account']")||e.target.id==="accountModal"){closeAccountModal();return;}
-      const accountModeBtn=e.target.closest("[data-account-mode]");if(accountModeBtn){setAccountMode(accountModeBtn.dataset.accountMode);return;}
       if(e.target.closest("#accountLogoutBtn")){logoutStudent();return;}
       if(e.target.closest("[data-action='setup-student']")){openStudentSetup();return;}
       if(e.target.closest("[data-action='close-student-setup']")||e.target.id==="studentSetupModal"){closeStudentSetup();return;}
@@ -12519,7 +12481,6 @@ Achievements: National Finalist, Smart India Hackathon 2024 • Top 1.5% in Leet
     }
 
     document.addEventListener("submit", (e) => {
-      if(e.target&&e.target.id==="accountForm"){e.preventDefault();submitAccountForm(e.target);return;}
       if(e.target&&e.target.id==="studentSettingsForm"){e.preventDefault();saveStudentSettings(e.target);return;}
       if(e.target&&e.target.id==="deleteAccountForm"){e.preventDefault();deleteStudentAccount(e.target);return;}
       if(e.target&&e.target.id==="trackerForm"){e.preventDefault();submitTrackerItem(e.target);return;}
@@ -12530,7 +12491,7 @@ Achievements: National Finalist, Smart India Hackathon 2024 • Top 1.5% in Leet
     workspace = installWorkspaceUI({
       student:()=>studentAccount, profile:()=>studentProfile, roadmap:()=>currentDegreeRoadmap, trackers:()=>studentTrackerItems,
       toast:showToast, syncDialog:syncDialogAccessibility, closeAccount:closeAccountModal, navigate:navigateTo,
-      reloadAccount:loadStudentAccount, reloadTracker:loadStudentTracker, renderPortfolio:renderPortfolioPreview, setAccountMode,
+      reloadAccount:loadStudentAccount, reloadTracker:loadStudentTracker, renderPortfolio:renderPortfolioPreview,
       scanner:()=>{switchHubTab("ats",false);switchAuditSubtab("scanner");}, portfolioTab:()=>switchHubTab("portfolio",false)
     });
 

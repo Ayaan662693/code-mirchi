@@ -7,11 +7,10 @@ export function installWorkspaceUI(bridge) {
   const field=(label,name,type='text',extra='')=>`<label>${label}<input name="${name}" type="${type}" ${extra}></label>`;
   const button=(text,attrs='')=>`<button class="button" type="button" ${attrs}>${text}</button>`;
   const gate=()=>`<div class="ws-empty"><h2>Your own space to grow.</h2><p>Sign in to see your saved deadlines, finished projects, and personal drafts.</p>${button('My account / Sign in','data-action="open-account"')}</div>`;
-  let providers=null,admin=false,calendar=[],completed=[],drafts={resume_text:'',portfolio_fields:{}},loadedFor=null,loadPromise=null,calendarMonth=today().slice(0,7),calendarFilter='all',pendingImport=null,phoneRetryAt=0;
+  let providers=null,admin=false,calendar=[],completed=[],drafts={resume_text:'',portfolio_fields:{}},loadedFor=null,loadPromise=null,calendarMonth=today().slice(0,7),calendarFilter='all',pendingImport=null;
   let lastAccountId=null,requestVersion=0,saveTimer,dirtyDraft=false;
   const authReturn=new URLSearchParams(location.search);
-  let pendingGoogleLink=authReturn.get('auth_error')==='existing_account',accountNotice='';
-  if(pendingGoogleLink)accountNotice='Google confirmed your identity, but this email already has a Code Mirchi account. Sign in below with your Code Mirchi password (not your Google password), then connect Google to keep your saved progress.';
+  let accountNotice='';
   const api=async(url,options={})=>{const r=await fetch(url,{...options,headers:{'Content-Type':'application/json',...options.headers}});const data=await r.json();if(!r.ok)throw new Error(data.error||'Could not complete this request.');return data;};
   const post=(url,body={},method='POST')=>api(url,{method,body:JSON.stringify(body)});
   const showError=(form,message)=>{let el=form.querySelector('[data-form-message]');if(!el){el=document.createElement('p');el.dataset.formMessage='';el.setAttribute('role','alert');form.append(el);}el.textContent=message;};
@@ -23,44 +22,35 @@ export function installWorkspaceUI(bridge) {
     <h2 id="accountModalTitle">Your next chapter.</h2><p id="accountModalDescription">One account for your skills, deadlines, and next big move.</p>
     <p id="wsAccountNotice" class="ws-account-notice" role="status" hidden></p>
     <div class="ws-auth-tabs" role="tablist" aria-label="Sign-in method">
-      ${[['email','Email'],['google','Google'],['phone','Phone'],['admin','Admin']].map(([id,name])=>`<button type="button" role="tab" id="authTab-${id}" aria-controls="authPanel-${id}" aria-selected="${id==='email'}" tabindex="${id==='email'?0:-1}" data-auth-tab="${id}">${name}</button>`).join('')}
+      ${[['google','Student'],['admin','Admin']].map(([id,name])=>`<button type="button" role="tab" id="authTab-${id}" aria-controls="authPanel-${id}" aria-selected="${id==='google'}" tabindex="${id==='google'?0:-1}" data-auth-tab="${id}">${name}</button>`).join('')}
     </div>
-    <div id="authPanel-email" role="tabpanel" aria-labelledby="authTab-email">
+    <div id="authPanel-google" role="tabpanel" aria-labelledby="authTab-google">
       <div id="wsSignedIn" hidden><div class="ws-session"><span class="ws-status-dot"></span><strong id="wsAccountLabel"></strong><p>Your work is saved to this account.</p></div><div class="ws-actions">${button('Privacy & account settings','id="accountSettingsBtn"')}${button('Sign out','id="accountLogoutBtn"')}</div></div>
-      <div id="wsEmailEntry"><div class="account-mode-switch" role="group" aria-label="Account action"><button type="button" class="active" data-account-mode="login">Sign in</button><button type="button" data-account-mode="register">Create account</button></div>
-      <form id="accountForm"><div id="accountNameField" hidden><label for="accountName">Your name</label><input id="accountName" name="name" maxlength="60" autocomplete="name"></div><label for="accountEmail">Email address</label><input id="accountEmail" name="email" type="email" maxlength="254" autocomplete="username" required placeholder="you@example.com"><label for="accountPassword">Password</label><div class="ws-password"><input id="accountPassword" name="password" type="password" minlength="10" maxlength="200" autocomplete="current-password" required aria-describedby="wsPasswordHelp"><button type="button" data-show-password="accountPassword" aria-label="Show password" aria-pressed="false">Show</button></div><p id="wsPasswordHelp" class="ws-help">Use at least 10 characters. Password managers and paste are welcome.</p><p data-form-message role="alert"></p><button class="button setup-submit" id="accountSubmitBtn" type="submit">Sign in →</button></form></div>
+      <div class="ws-provider-icon" aria-hidden="true">G</div><h3>Continue with Google</h3><p>Google verifies your email. Code Mirchi only requests your name, email, and identity, with no access to your inbox.</p><a class="button" id="wsGoogleStart" href="/api/auth/google/start">Continue with Google</a><p id="wsGoogleStatus" class="ws-help" role="status"></p>
     </div>
-    <div id="authPanel-google" role="tabpanel" aria-labelledby="authTab-google" hidden><div class="ws-provider-icon" aria-hidden="true">G</div><h3>Continue with Google</h3><p>Use your Google account. Code Mirchi only requests your name, email, and identity—not access to your inbox.</p><a class="button" id="wsGoogleStart" href="/api/auth/google/start">Continue with Google ↗</a><p id="wsGoogleStatus" class="ws-help" role="status"></p></div>
-    <div id="authPanel-phone" role="tabpanel" aria-labelledby="authTab-phone" hidden><h3>A code. And you’re in.</h3><p>Use a phone number you own. We’ll text a one-time verification code.</p><p id="wsPhoneStatus" class="ws-help" role="status"></p><form id="wsPhoneStart">${field('Your name (for a new account)','name','text','maxlength="60" autocomplete="name"')}${field('Phone number with country code','phone','tel','required autocomplete="tel" placeholder="+919876543210" pattern="\\+[1-9][0-9]{7,14}"')}<p class="ws-help">SMS verification is handled by Twilio. Standard message rates may apply.</p><button class="button" type="submit">Send verification code</button><p data-form-message role="alert"></p></form><form id="wsPhoneCheck" hidden>${field('Six-digit verification code','code','text','required inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6"')}<button class="button" type="submit">Verify & continue →</button><p data-form-message role="alert"></p></form></div>
-    <div id="authPanel-admin" role="tabpanel" aria-labelledby="authTab-admin" hidden><h3>Administrator access</h3><p>For the Code Mirchi team. Student sign-ins never grant administrator access.</p><form id="wsAdminLogin">${field('Administrator access key','key','password','required autocomplete="off" maxlength="512"')}<button class="button" type="submit">Open admin dashboard →</button><p data-form-message role="alert"></p></form><div id="wsAdminSession" hidden><p>You’re signed in as an administrator.</p><div class="ws-actions">${button('Open dashboard','data-ws="admin-open"')}${button('Sign out of admin','data-ws="admin-logout"')}</div></div></div>
-    <p class="account-privacy-note">Your student data stays private. Manage visibility, export your data, or delete your account in settings.</p>
+    <div id="authPanel-admin" role="tabpanel" aria-labelledby="authTab-admin" hidden><h3>Administrator access</h3><p>Use your private access key and a fresh code from your authenticator app.</p><form id="wsAdminLogin">${field('Administrator access key','key','password','required autocomplete="off" maxlength="512"')}${field('Six-digit authenticator code','code','text','required inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6"')}<button class="button" type="submit">Open admin dashboard</button><p data-form-message role="alert"></p></form><div id="wsAdminSession" hidden><p>You’re signed in as an administrator.</p><div class="ws-actions">${button('Open dashboard','data-ws="admin-open"')}${button('Sign out of admin','data-ws="admin-logout"')}</div></div></div>
+    <p class="account-privacy-note">Manage visibility, export your data, or delete your account in settings. Password and phone sign-in are unavailable for this launch.</p>
   </div>`;
   $('accountModal').innerHTML=accountHTML();
-  async function openAccount(tab=pendingGoogleLink&&bridge.student()?'google':'email') {
+  async function openAccount(tab='google') {
+    if(!['google','admin'].includes(tab))tab='google';
     const modal=$('accountModal');modal.classList.add('open');bridge.syncDialog(modal);selectAuthTab(tab);$('accountModalTitle').textContent=bridge.student()?'My account.':'Your next chapter.';
-    $('wsSignedIn').hidden=!bridge.student();$('wsEmailEntry').hidden=Boolean(bridge.student());$('wsAccountLabel').textContent=accountLabel();
-    document.querySelectorAll('#accountForm [data-form-message]').forEach(el=>el.textContent='');
+    $('wsSignedIn').hidden=!bridge.student();$('wsAccountLabel').textContent=accountLabel();
     $('wsAccountNotice').textContent=accountNotice;$('wsAccountNotice').hidden=!accountNotice;
-    if(pendingGoogleLink&&!bridge.student()){bridge.setAccountMode('login');$('accountModalTitle').textContent='Connect your existing account.';}
-    (tab==='email'&&bridge.student()?$('accountSettingsBtn'):$('authTab-'+tab)).focus();
-    try{const [p,a]=await Promise.all([api('/api/auth/providers'),api('/api/auth/admin/me')]);providers=p;admin=a.authenticated;renderProviders();}catch{['wsGoogleStatus','wsPhoneStatus'].forEach(id=>$(id).textContent='Could not check availability. Please try again.');}
+    (tab==='google'&&bridge.student()?$('accountSettingsBtn'):$('authTab-'+tab)).focus();
+    try{const [p,a]=await Promise.all([api('/api/auth/providers'),api('/api/auth/admin/me')]);providers=p;admin=a.authenticated;renderProviders();renderAdminControls();}catch{$('wsGoogleStatus').textContent='Could not check sign-in availability. Please try again.';}
   }
-  function selectAuthTab(tab){
-    for(const id of ['email','google','phone','admin']){$('authPanel-'+id).hidden=id!==tab;$('authTab-'+id).setAttribute('aria-selected',String(id===tab));$('authTab-'+id).tabIndex=id===tab?0:-1;}
-  }
-  async function afterEmailLogin(){
-    if(!pendingGoogleLink)return false;
-    accountNotice='You’re signed in to Code Mirchi. Choose Connect Google below and select the same Google account. After connecting it, you can use Google to sign in next time.';
-    await openAccount('google');return true;
-  }
+  function selectAuthTab(tab){for(const id of ['google','admin']){$('authPanel-'+id).hidden=id!==tab;$('authTab-'+id).setAttribute('aria-selected',String(id===tab));$('authTab-'+id).tabIndex=id===tab?0:-1;}}
+  async function afterEmailLogin(){return false;}
   function renderProviders(){
     if(!providers)return;
-    const signed=Boolean(bridge.student()),g=$('wsGoogleStart');g.href='/api/auth/google/start'+(signed?'?link=1':'');g.textContent=signed?'Connect Google ↗':'Continue with Google ↗';g.hidden=!providers.google;
-    $('wsGoogleStatus').textContent=providers.google?(signed?'Connect Google to this account so you keep the same saved progress.':'Already have an email account? Sign in with email first, then connect Google here.'):'Google sign-in is being set up. Email sign-in is available now.';
-    $('wsPhoneStatus').textContent=providers.phone?(signed?'This number will be connected to your current account.':'Already have an account? Sign in first to connect your number and keep your existing progress.'):'Phone sign-in is being set up. Email sign-in is available now.';
-    $('wsPhoneStart').hidden=!providers.phone;$('wsPhoneCheck').hidden=true;
+    const g=$('wsGoogleStart');g.href='/api/auth/google/start';g.textContent=bridge.student()?'Verify with Google again':'Continue with Google';g.hidden=!providers.google;
+    $('wsGoogleStatus').textContent=providers.google?(bridge.student()?'Before deleting your account, verify again using the same Google account.':'For existing progress, use your matching Gmail or Google Workspace account.'):'Google sign-in is temporarily unavailable. Please try again later.';
     $('wsAdminLogin').hidden=admin;$('wsAdminSession').hidden=!admin;
   }
+  function renderAdminControls(){for(const el of document.querySelectorAll('#openModalBtn,[data-open-modal],#openModalForStateBtn,#openPostOppModalBtn,#emptyPostOppBtn,#openSubmitProjectModalBtn,#emptySubmitProjBtn'))el.hidden=!admin;}
+  function requireAdmin(){if(admin)return true;accountNotice='Administrator sign-in is required to publish a listing.';openAccount('admin');return false;}
+  api('/api/auth/admin/me').then(a=>{admin=a.authenticated;renderAdminControls();}).catch(()=>{});
   function page(route){
     if(route==='/calendar')return `<section class="ws-page"><p class="eyebrow">YOUR TIME, IN ONE PLACE</p><h1>The Mirchi calendar.</h1><p>Saved opportunities, hackathon dates, contests, and your own next steps.</p><div id="wsCalendarRoot" aria-live="polite"><p>Loading your calendar…</p></div></section>`;
     if(route==='/my-projects')return `<section class="ws-page"><p class="eyebrow">BUILD IT. SHOW IT.</p><h1>Your work deserves a spotlight.</h1><p>Save what you actually built, then carry it into your resume and portfolio.</p><div id="wsProjectsRoot" aria-live="polite"><p>Loading your projects…</p></div></section>`;
@@ -82,7 +72,7 @@ export function installWorkspaceUI(bridge) {
     renderHome();
   }
   function hydrate(){
-    sync();
+    sync();renderAdminControls();
     if($('wsCalendarRoot')||$('wsProjectsRoot')||document.querySelector('#top')||$('atsHubSection'))load();
     if($('wsAdminRoot')&&!$('wsAdminRoot').dataset.loaded){$('wsAdminRoot').dataset.loaded='1';loadAdmin();}
     for(const card of document.querySelectorAll('.competitive-card'))if(!card.querySelector('[data-ws-contest]')){const title=card.querySelector('h3')?.textContent;if(title){const b=document.createElement('button');b.type='button';b.className='ws-text-button';b.dataset.wsContest=title;b.textContent='Add a date to my calendar →';card.append(b);}}
@@ -149,13 +139,12 @@ export function installWorkspaceUI(bridge) {
     try{
       const [o,l,s,u]=await Promise.all([api('/api/admin/overview'),api('/api/admin/listing-reports'),api('/api/admin/student-safety-reports'),api('/api/admin/usage-summary')]);
       if(!$('wsAdminRoot'))return;admin=true;
-      root.innerHTML=`<div class="ws-toolbar"><p>Authenticated administrator · session expires after 4 hours</p><div class="ws-actions">${button('Refresh','data-ws="admin-refresh"')}${button('Sign out of admin','data-ws="admin-logout"')}</div></div><div class="ws-summary-grid">${[['Students',o.students],['Open listing reports',o.open_listing_reports],['Open safety reports',o.open_safety_reports],['Completed projects',o.completed_projects]].map(([label,n])=>`<div class="ws-summary-card"><span>${label}</span><h2>${n}</h2></div>`).join('')}</div><div class="ws-card"><h2>Sign-in services</h2><p>Google: ${o.providers.google?'Configured':'Setup required'} · Phone / Twilio: ${o.providers.phone?'Configured':'Setup required'}</p><p>Configuration status does not confirm successful delivery. Test each provider after setup.</p></div><h2 class="ws-subhead">Reports to review</h2>${[['listing',l.reports],['safety',s.reports]].map(([kind,rows])=>`<h3>${kind==='listing'?'Listing accuracy':'Student safety'}</h3>${rows.length?rows.map(r=>`<article class="ws-card"><span class="ws-chip">${esc(r.listing_kind||'Student safety')}</span><h3>${esc(r.reason)}</h3><p>${esc(r.details||'No extra details provided.')}</p><p class="ws-help">Reference: ${esc(r.listing_id||r.reported_name||r.squad_id||r.id)}</p><form class="ws-report-form ws-form" data-kind="${kind}" data-id="${esc(r.id)}"><label>Review outcome<select name="status"><option value="reviewed">Reviewed</option><option value="actioned">Action taken</option><option value="dismissed">Dismissed</option></select></label>${kind==='listing'?'<label>Reviewer note<textarea name="reviewer_note" maxlength="500" rows="2"></textarea></label>':''}<button class="button" type="submit">Save review</button><p data-form-message role="alert"></p></form></article>`).join(''):'<p class="ws-empty">No open reports.</p>'}`).join('')}<h2 class="ws-subhead">Listing verification</h2><p>Open the official page and check dates and eligibility before recording a review. This updates the review date; it does not automatically validate a listing.</p><div class="ws-admin-listings">${o.listings.map(x=>`<details class="ws-card"><summary>${esc(x.title)}</summary><p>${esc(x.kind)} · Last reviewed: ${esc(x.last_verified_at||'Never')} · Date: ${esc(x.deadline||'Not published')}</p>${/^https:\/\//.test(x.source_url)?`<a href="${esc(x.source_url)}" target="_blank" rel="noopener noreferrer">Open source ↗</a>`:''}<form class="ws-verify-form ws-form" data-kind="${x.kind}" data-id="${esc(x.id)}">${field('Official source reviewed','verification_source_url','url',`required value="${esc(x.source_url||'')}"`)}<label>What did you verify?<textarea name="verification_note" required maxlength="500" rows="2"></textarea></label><label class="ws-checkbox"><input type="checkbox" required> I checked the official source, dates, and eligibility.</label><button class="button" type="submit">Record verification</button><p data-form-message role="status"></p></form></details>`).join('')}</div><h2 class="ws-subhead">Opt-in usage · last 30 days</h2><p>Aggregate counts only. No student identities are attached.</p><div class="ws-card">${u.summary.length?u.summary.map(x=>`<p><strong>${esc(x.area)}</strong> · ${esc(x.event_name)}: ${x.total}</p>`).join(''):'<p>No opted-in activity recorded yet.</p>'}</div>`;
+      root.innerHTML=`<div class="ws-toolbar"><p>Authenticated administrator · session expires after 1 hour</p><div class="ws-actions">${button('Refresh','data-ws="admin-refresh"')}${button('Sign out of admin','data-ws="admin-logout"')}</div></div><div class="ws-summary-grid">${[['Students',o.students],['Open listing reports',o.open_listing_reports],['Open safety reports',o.open_safety_reports],['Completed projects',o.completed_projects]].map(([label,n])=>`<div class="ws-summary-card"><span>${label}</span><h2>${n}</h2></div>`).join('')}</div><div class="ws-card"><h2>Sign-in services</h2><p>Google: ${o.providers.google?'Configured':'Setup required'} · Student sign-in: Google only</p><p>Configuration status does not confirm successful delivery. Test each provider after setup.</p></div><h2 class="ws-subhead">Reports to review</h2>${[['listing',l.reports],['safety',s.reports]].map(([kind,rows])=>`<h3>${kind==='listing'?'Listing accuracy':'Student safety'}</h3>${rows.length?rows.map(r=>`<article class="ws-card"><span class="ws-chip">${esc(r.listing_kind||'Student safety')}</span><h3>${esc(r.reason)}</h3><p>${esc(r.details||'No extra details provided.')}</p><p class="ws-help">Reference: ${esc(r.listing_id||r.reported_name||r.squad_id||r.id)}</p><form class="ws-report-form ws-form" data-kind="${kind}" data-id="${esc(r.id)}"><label>Review outcome<select name="status"><option value="reviewed">Reviewed</option><option value="actioned">Action taken</option><option value="dismissed">Dismissed</option></select></label>${kind==='listing'?'<label>Reviewer note<textarea name="reviewer_note" maxlength="500" rows="2"></textarea></label>':''}<button class="button" type="submit">Save review</button><p data-form-message role="alert"></p></form></article>`).join(''):'<p class="ws-empty">No open reports.</p>'}`).join('')}<h2 class="ws-subhead">Listing verification</h2><p>Open the official page and check dates and eligibility before recording a review. This updates the review date; it does not automatically validate a listing.</p><div class="ws-admin-listings">${o.listings.map(x=>`<details class="ws-card"><summary>${esc(x.title)}</summary><p>${esc(x.kind)} · Last reviewed: ${esc(x.last_verified_at||'Never')} · Date: ${esc(x.deadline||'Not published')}</p>${/^https:\/\//.test(x.source_url)?`<a href="${esc(x.source_url)}" target="_blank" rel="noopener noreferrer">Open source ↗</a>`:''}<form class="ws-verify-form ws-form" data-kind="${x.kind}" data-id="${esc(x.id)}">${field('Official source reviewed','verification_source_url','url',`required value="${esc(x.source_url||'')}"`)}<label>What did you verify?<textarea name="verification_note" required maxlength="500" rows="2"></textarea></label><label class="ws-checkbox"><input type="checkbox" required> I checked the official source, dates, and eligibility.</label><button class="button" type="submit">Record verification</button><p data-form-message role="status"></p></form></details>`).join('')}</div><h2 class="ws-subhead">Opt-in usage · last 30 days</h2><p>Aggregate counts only. No student identities are attached.</p><div class="ws-card">${u.summary.length?u.summary.map(x=>`<p><strong>${esc(x.area)}</strong> · ${esc(x.event_name)}: ${x.total}</p>`).join(''):'<p>No opted-in activity recorded yet.</p>'}</div>`;
     }catch(error){admin=false;root.innerHTML=`<div class="ws-empty"><h2>Administrator sign-in required.</h2><p>${esc(error.message)}</p>${button('Sign in as administrator','data-ws="admin-signin"')}</div>`;}
   }
   document.addEventListener('click',async event=>{
     const target=event.target.closest('button,a');if(!target)return;
     try{
-      if(target.id==='accountSettingsBtn'){api('/api/auth/methods').then(methods=>{const input=$('deleteAccountPassword');input.required=methods.password;input.hidden=!methods.password;const label=document.querySelector('label[for=deleteAccountPassword]');if(label)label.textContent=methods.password?'Confirm your password':'For Google/phone accounts, sign in again within five minutes before deleting.';}).catch(()=>{});}
       if(target.dataset.authTab){selectAuthTab(target.dataset.authTab);return;}
       if(target.dataset.showPassword){const input=$(target.dataset.showPassword);input.type=input.type==='password'?'text':'password';target.textContent=input.type==='password'?'Show':'Hide';target.setAttribute('aria-label',input.type==='password'?'Show password':'Hide password');target.setAttribute('aria-pressed',String(input.type==='text'));return;}
       if(target.dataset.wsCalendarDelete){target.disabled=true;await api('/api/student/calendar/'+encodeURIComponent(target.dataset.wsCalendarDelete),{method:'DELETE'});await load(true);notice('Date removed.');return;}
@@ -169,7 +158,7 @@ export function installWorkspaceUI(bridge) {
         case 'admin-signin':openAccount('admin');break;
         case 'admin-open':bridge.closeAccount();bridge.navigate('/admin');break;
         case 'admin-refresh':await loadAdmin();break;
-        case 'admin-logout':await post('/api/auth/admin/logout');admin=false;renderProviders();if($('wsAdminRoot'))await loadAdmin();notice('Signed out of administrator access.');break;
+        case 'admin-logout':await post('/api/auth/admin/logout');admin=false;renderProviders();renderAdminControls();if($('wsAdminRoot'))await loadAdmin();notice('Signed out of administrator access.');break;
         case 'month-prev':case 'month-next':{const [y,m]=calendarMonth.split('-').map(Number),date=new Date(y,m-1+(target.dataset.ws==='month-prev'?-1:1),1);calendarMonth=`${date.getFullYear()}-${String(date.getMonth()+1).padStart(2,'0')}`;renderCalendar();break;}
         case 'month-today':calendarMonth=today().slice(0,7);renderCalendar();break;
         case 'save-drafts':await saveDrafts();break;
@@ -179,16 +168,11 @@ export function installWorkspaceUI(bridge) {
     }catch(error){notice(error.message);target.disabled=false;}
   });
   document.addEventListener('submit',async event=>{
-    const form=event.target;if(!form.matches('#wsPhoneStart,#wsPhoneCheck,#wsAdminLogin,#wsCalendarForm,#wsProjectForm,.ws-report-form,.ws-verify-form'))return;
+    const form=event.target;if(!form.matches('#wsAdminLogin,#wsCalendarForm,#wsProjectForm,.ws-report-form,.ws-verify-form'))return;
     event.preventDefault();const submit=form.querySelector('[type="submit"]');submit.disabled=true;showError(form,'');const data=Object.fromEntries(new FormData(form));
     try{
-      if(form.id==='wsPhoneStart'){
-        if(Date.now()<phoneRetryAt)throw new Error('Please wait a minute before requesting another code.');
-        await post('/api/auth/phone/start',{...data,link:Boolean(bridge.student())});phoneRetryAt=Date.now()+60000;$('wsPhoneCheck').hidden=false;showError(form,'Code sent. Check your SMS messages.');$('wsPhoneCheck').elements.code.focus();
-      }else if(form.id==='wsPhoneCheck'){
-        await post('/api/auth/phone/check',data);form.reset();await bridge.reloadAccount();bridge.closeAccount();sync();notice('Phone verified. Your account is ready.');
-      }else if(form.id==='wsAdminLogin'){
-        await post('/api/auth/admin/login',data);form.reset();admin=true;bridge.closeAccount();bridge.navigate('/admin');if($('wsAdminRoot'))await loadAdmin();
+      if(form.id==='wsAdminLogin'){
+        await post('/api/auth/admin/login',data);form.reset();admin=true;renderAdminControls();bridge.closeAccount();bridge.navigate('/admin');if($('wsAdminRoot'))await loadAdmin();
       }else if(form.id==='wsCalendarForm'){
         await post('/api/student/calendar',data);calendarMonth=data.date.slice(0,7);await load(true);notice('Date saved to your calendar.');
       }else if(form.id==='wsProjectForm'){
@@ -206,7 +190,7 @@ export function installWorkspaceUI(bridge) {
     if(event.target.dataset.wsTrackerStatus){try{await post('/api/student/tracker/'+encodeURIComponent(event.target.dataset.wsTrackerStatus),{status:event.target.value},'PATCH');await bridge.reloadTracker();await load(true);}catch(error){notice(error.message);await bridge.reloadTracker();}}
   });
   document.addEventListener('keydown',event=>{
-    if(event.target.matches('[data-auth-tab]')&&['ArrowLeft','ArrowRight','Home','End'].includes(event.key)){event.preventDefault();const tabs=['email','google','phone','admin'],current=tabs.indexOf(event.target.dataset.authTab),index=event.key==='Home'?0:event.key==='End'?3:(current+(event.key==='ArrowRight'?1:3))%4;selectAuthTab(tabs[index]);$('authTab-'+tabs[index]).focus();}
+    if(event.target.matches('[data-auth-tab]')&&['ArrowLeft','ArrowRight','Home','End'].includes(event.key)){event.preventDefault();const tabs=['google','admin'],current=tabs.indexOf(event.target.dataset.authTab),index=event.key==='Home'?0:event.key==='End'?tabs.length-1:(current+1)%tabs.length;selectAuthTab(tabs[index]);$('authTab-'+tabs[index]).focus();}
     if(event.key==='Escape'&&$('accountModal').classList.contains('open'))bridge.closeAccount();
   });
   document.addEventListener('input',event=>{if(bridge.student()&&event.target.closest('#atsHubSection')&&event.target.matches('#resumeTextarea,[id^="pf"],[id^="proj"]')){dirtyDraft=true;if($('wsDraftStatus'))$('wsDraftStatus').textContent='Unsaved changes. Choose Save draft before leaving.';}});
@@ -218,12 +202,12 @@ export function installWorkspaceUI(bridge) {
   const originalRender=render;render=()=>{originalRender();applyPrefills();};
   async function handleAuthReturn(){
     if(!authReturn.has('auth_error')&&!authReturn.has('auth_success'))return;
-    const errors={google_unavailable:'Google sign-in is not configured yet. Use email to continue.',signin_first:'Sign in to your account first, then connect this method.',expired:'Your sign-in request expired. Please try again.',cancelled:'Google sign-in was cancelled.',existing_account:'This email already has an account. Sign in with your password first, then connect Google.',already_linked:'That sign-in method is already linked to another account.',google_failed:'Google sign-in could not be completed. Please try again.'};
+    const errors={google_unavailable:'Google sign-in is temporarily unavailable. Please try again later.',signin_first:'Sign in to your account first, then connect this method.',expired:'Your sign-in request expired. Please try again.',cancelled:'Google sign-in was cancelled.',existing_account:'Use the Google account with the email you previously registered.',already_linked:'That sign-in method is already linked to another account.',google_failed:'Google sign-in could not be completed. Please try again.'};
     if(authReturn.has('auth_error')){
       accountNotice=accountNotice||errors[authReturn.get('auth_error')]||'Sign-in could not be completed. Please try again.';
       await openAccount();
     }else if(bridge.student()){
-      pendingGoogleLink=false;accountNotice='Google is connected. You’re signed in and your progress is saved to this account.';
+      accountNotice='Google is connected. You’re signed in and your progress is saved to this account.';
       await openAccount('google');notice('Signed in with Google.');
     }else{
       accountNotice='Google returned successfully, but Code Mirchi could not restore your session. Please try signing in again and allow cookies for this site.';
@@ -231,5 +215,5 @@ export function installWorkspaceUI(bridge) {
     }
     const clean=new URL(location.href);clean.searchParams.delete('auth_error');clean.searchParams.delete('auth_success');history.replaceState({},'',clean.pathname+clean.search+clean.hash);
   }
-  return {openAccount,afterEmailLogin,handleAuthReturn,page,hydrate,sync,refresh:()=>load(true),dirty:()=>dirtyDraft};
+  return {requireAdmin,openAccount,afterEmailLogin,handleAuthReturn,page,hydrate,sync,refresh:()=>load(true),dirty:()=>dirtyDraft};
 }

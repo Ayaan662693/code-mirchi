@@ -1,5 +1,6 @@
 import express, { Request, Response, NextFunction } from 'express';
-import cors from 'cors';
+import {production, productionProblems} from './server/config.js';
+import {securityHeaders, rateLimit, secureCookie} from './server/security.js';
 import path from 'node:path';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
@@ -8,21 +9,16 @@ import * as backup from './server/backup.js';
 import { installRoadmaps } from './server/roadmaps.js';
 import { installWorkspace, hasAdminSession, sameOrigin } from './server/workspace.js';
 
-// Load .env if present (Node does not do this by itself, so ADMIN_API_KEY in .env was silently ignored)
-try {
-  process.loadEnvFile(path.resolve(process.cwd(), '.env'));
-} catch {
-  // no .env file - fine, real environment variables are used
-}
+if(production){const problems=productionProblems();if(problems.length)throw new Error('Production configuration incomplete:\n'+problems.join('\n'));}
 
 const app = express();
 // Hosts like Render/Railway/Fly inject PORT; hardcoding 3000 breaks their health checks
 const PORT = Number(process.env.PORT) || 3000;
-const HOST = '0.0.0.0';
+const HOST = process.env.HOST || (production?'0.0.0.0':'127.0.0.1');
 
 // Number of reverse proxies in front of the app (Render/Railway = 1, Cloudflare + host = 2, none = 0).
 // Needed so req.ip is the real client and X-Forwarded-For cannot be spoofed to dodge rate limits.
-const TRUST_PROXY = process.env.TRUST_PROXY !== undefined ? Number(process.env.TRUST_PROXY) : 1;
+const TRUST_PROXY = process.env.TRUST_PROXY !== undefined ? Number(process.env.TRUST_PROXY) : 0;
 app.set('trust proxy', TRUST_PROXY);
 
 // No hardcoded fallback key: if unset, use a random one for this run so nobody can guess it.
@@ -31,85 +27,18 @@ if (!process.env.ADMIN_API_KEY) {
   console.warn('⚠️  ADMIN_API_KEY is not set. Using a random key for this run (API-key admin access disabled).');
 }
 
-function safeEqual(a: string, b: string): boolean {
-  const ha = crypto.createHash('sha256').update(a).digest();
-  const hb = crypto.createHash('sha256').update(b).digest();
-  return crypto.timingSafeEqual(ha, hb);
-}
-
-// --- Basic Middlewares ---
-app.use('/api', sameOrigin);
-app.use(cors());
-app.use('/api/auth', (_req, res, next) => { res.setHeader('Cache-Control', 'no-store'); next(); });
-app.use('/api/student', (_req, res, next) => { res.setHeader('Cache-Control', 'no-store'); next(); });
-app.use('/api/admin', (_req, res, next) => { res.setHeader('Cache-Control', 'no-store'); next(); });
-app.use(express.json({ limit: '200kb' }));
-app.use(express.urlencoded({ extended: true }));
-
-// --- Security Headers Middleware ---
-app.use((req: Request, res: Response, next: NextFunction) => {
-  res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains; preload');
-  res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
-  next();
-});
-
-// --- Simple In-Memory Rate Limiter ---
-interface RateLimitEntry {
-  count: number;
-  resetAt: number;
-}
-const rateLimits = new Map<string, RateLimitEntry>();
-
-function rateLimit(maxRequests: number, windowSeconds: number) {
-  return (req: Request, res: Response, next: NextFunction) => {
-    // req.ip honours 'trust proxy'; never read X-Forwarded-For directly (client-spoofable).
-    // Key on the route pattern (e.g. /api/squads/:squadId/toggle), not the raw path, otherwise
-    // every different :id gets its own fresh bucket and the limit can be bypassed.
-    const ip = req.ip || req.socket.remoteAddress || '127.0.0.1';
-    const key = `${ip}:${req.method}:${req.baseUrl}${req.route?.path ?? req.path}`;
-    const now = Date.now();
-    const windowMs = windowSeconds * 1000;
-
-    let entry = rateLimits.get(key);
-    if (!entry || now > entry.resetAt) {
-      entry = { count: 1, resetAt: now + windowMs };
-      rateLimits.set(key, entry);
-      return next();
-    }
-
-    entry.count += 1;
-    if (entry.count > maxRequests) {
-      res.status(429).json({
-        error: 'Too Many Requests. Please slow down.',
-        retry_after_seconds: Math.ceil((entry.resetAt - now) / 1000)
-      });
-      return;
-    }
-    next();
-  };
-}
-
-// Clean up expired rate limit entries every 5 minutes
-setInterval(() => {
-  const now = Date.now();
-  for (const [k, v] of rateLimits.entries()) {
-    if (now > v.resetAt) rateLimits.delete(k);
-  }
-}, 300000);
-
-// --- Admin Auth Middleware ---
-function requireAdmin(req: Request, res: Response, next: NextFunction) {
-  // Header only: keys in query strings end up in access logs and browser history
-  if (hasAdminSession(req, ADMIN_API_KEY)) return next();
-  const providedKey = req.headers['x-admin-key'];
-  if (providedKey && safeEqual(String(providedKey), ADMIN_API_KEY)) {
-    return next();
-  }
-
-
-  res.status(401).json({ error: 'Unauthorized. Admin authorization required.' });
+app.disable('x-powered-by');
+app.use(securityHeaders);
+app.use((req,res,next)=>{if(production&&!req.secure){res.status(400).json({error:'HTTPS is required.'});return;}next();});
+app.use('/api',sameOrigin);
+app.use('/api',(req,res,next)=>{res.setHeader('Cache-Control','no-store');next();});
+app.use(express.json({limit:'200kb'}));
+app.use('/api',(req,res,next)=>{if(!['GET','HEAD','OPTIONS'].includes(req.method)&&Number(req.headers['content-length']||0)>0&&!req.is('application/json')){res.status(415).json({error:'Use application/json.'});return;}next();});
+app.use('/api',rateLimit(240,60,'api-global'));
+app.use('/api/student',(req,res,next)=>['GET','HEAD','OPTIONS'].includes(req.method)?next():rateLimit(120,60,'student-writes')(req,res,next));
+function requireAdmin(req: Request,res: Response,next: NextFunction){
+  if(hasAdminSession(req,ADMIN_API_KEY))return next();
+  res.status(401).json({error:'Sign in as an administrator with your key and authenticator code.'});
 }
 
 // --- Student accounts and private student data ---
@@ -124,46 +53,25 @@ function currentStudent(req: Request): db.StudentPublic | null {
   return db.getStudentForSession(crypto.createHash('sha256').update(token).digest('hex'));
 }
 function setStudentSession(res: Response, req: Request, token: string, expiresAt: number): void {
-  const flags = `HttpOnly; SameSite=Lax; Path=/; Max-Age=${Math.max(0, Math.floor((expiresAt-Date.now())/1000))}${req.secure ? '; Secure' : ''}`;
+  const flags = `HttpOnly; SameSite=Lax; Path=/; Max-Age=${Math.max(0, Math.floor((expiresAt-Date.now())/1000))}${secureCookie(req) ? '; Secure' : ''}`;
   res.append('Set-Cookie', `cm_student=${token}; ${flags}`);
 }
 function startStudentSession(student: db.StudentPublic, req: Request, res: Response): void {
   const oldToken=readStudentToken(req); if(oldToken)db.deleteStudentSession(crypto.createHash('sha256').update(oldToken).digest('hex'));
   const token=crypto.randomBytes(32).toString('base64url'), expiresAt=Date.now()+STUDENT_SESSION_MS;
-  db.createStudentSession(crypto.createHash('sha256').update(token).digest('hex'),student.id,expiresAt);
+  db.createStudentSession(crypto.createHash('sha256').update(token).digest('hex'),student.id,expiresAt,'google');
   setStudentSession(res,req,token,expiresAt);
 }
-function passwordDigest(password:string,salt:string):string { return crypto.scryptSync(password,salt,64).toString('hex'); }
-function safePasswordMatch(a:string,b:string):boolean { try { return crypto.timingSafeEqual(Buffer.from(a,'hex'),Buffer.from(b,'hex')); } catch { return false; } }
 installRoadmaps(app, { currentStudent, rateLimit });
 installWorkspace(app, { currentStudent, startStudentSession, requireAdmin, rateLimit, adminKey: ADMIN_API_KEY });
-app.post('/api/auth/register', rateLimit(8, 60), (req:Request,res:Response) => {
-  const email=String(req.body?.email||'').trim().toLowerCase();
-  const name=String(req.body?.name||'').trim().slice(0,60);
-  const password=String(req.body?.password||'');
-  if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)||email.length>254){res.status(400).json({error:'Enter a valid email address.'});return;}
-  if(name.length<2){res.status(400).json({error:'Name must be at least 2 characters.'});return;}
-  if(password.length<10||password.length>200){res.status(400).json({error:'Use a password between 10 and 200 characters.'});return;}
-  if(db.getStudentByEmail(email)){res.status(409).json({error:'An account with this email already exists.'});return;}
-  const salt=crypto.randomBytes(16).toString('hex');
-  try { const student=db.createStudent(email,name,passwordDigest(password,salt),salt); startStudentSession(student,req,res); res.status(201).json({student,profile:db.getStudentProfile(student.id),progress:db.getStudentProgress(student.id)}); }
-  catch { res.status(409).json({error:'Could not create account. Please try again.'}); }
-});
-app.post('/api/auth/login', rateLimit(12, 60), (req:Request,res:Response) => {
-  const email=String(req.body?.email||'').trim().toLowerCase(), password=String(req.body?.password||'');
-  const row=db.getStudentByEmail(email);
-  const candidate=row?passwordDigest(password,row.password_salt):passwordDigest(password,'codemirchi-invalid-login-salt');
-  if(!row||!safePasswordMatch(candidate,row.password_hash)){res.status(401).json({error:'Email or password is incorrect.'});return;}
-  const student={id:row.id,email:row.email,display_name:row.display_name}; startStudentSession(student,req,res);
-  res.json({student,profile:db.getStudentProfile(student.id),progress:db.getStudentProgress(student.id)});
-});
+app.post(['/api/auth/register','/api/auth/login'],(_req,res)=>res.status(410).json({error:'Use Continue with Google. Email/password sign-in is disabled.'}));
 app.get('/api/auth/me', (req:Request,res:Response) => {
   const student=currentStudent(req); if(!student){res.status(401).json({authenticated:false});return;}
   res.json({authenticated:true,student,profile:db.getStudentProfile(student.id),progress:db.getStudentProgress(student.id),saved:db.getStudentSavedItems(student.id),tracker:db.listStudentTrackerItems(student.id)});
 });
 app.post('/api/auth/logout', (req:Request,res:Response) => {
   const token=readStudentToken(req); if(token)db.deleteStudentSession(crypto.createHash('sha256').update(token).digest('hex'));
-  res.setHeader('Set-Cookie','cm_student=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0'); res.json({success:true});
+  res.setHeader('Set-Cookie',`cm_student=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0${secureCookie(req)?'; Secure':''}`); res.json({success:true});
 });
 app.put('/api/student/account',(req:Request,res:Response)=>{
  const student=currentStudent(req);if(!student){res.status(401).json({error:'Sign in to edit your account.'});return;}
@@ -184,11 +92,10 @@ app.get('/api/student/export',(req:Request,res:Response)=>{
 });
 app.delete('/api/student/account',rateLimit(5,60),(req:Request,res:Response)=>{
  const student=currentStudent(req);if(!student){res.status(401).json({error:'Sign in to delete your account.'});return;}
- const password=String(req.body?.password||''),row=db.getDb().prepare('SELECT * FROM students WHERE id=?').get(student.id) as any;
- const recentExternal=row?.password_hash==='!external'&&Boolean(db.getDb().prepare("SELECT 1 FROM student_sessions WHERE token_hash=? AND created_at>=datetime('now','-5 minutes')").get(crypto.createHash('sha256').update(readStudentToken(req)).digest('hex')));
- if(!row||(!recentExternal&&!safePasswordMatch(passwordDigest(password,row.password_salt),row.password_hash))){res.status(401).json({error:row?.password_hash==='!external'?'Sign out and sign in with Google or phone again, then delete within five minutes.':'Password is incorrect.'});return;}
+ const recent=Boolean(db.getDb().prepare("SELECT 1 FROM student_sessions WHERE token_hash=? AND auth_provider='google' AND created_at>=datetime('now','-5 minutes')").get(crypto.createHash('sha256').update(readStudentToken(req)).digest('hex')));
+ if(!recent){res.status(401).json({error:'Sign out and sign in with Google again, then delete your account within five minutes.'});return;}
  if(String(req.body?.confirmation||'')!=='DELETE'){res.status(400).json({error:'Type DELETE to confirm account deletion.'});return;}
- db.deleteStudentAccount(student.id);res.setHeader('Set-Cookie','cm_student=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0');res.json({success:true});
+ db.deleteStudentAccount(student.id);res.setHeader('Set-Cookie',`cm_student=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0${secureCookie(req)?'; Secure':''}`);res.json({success:true});
 });
 app.get('/api/student/blocks',(req:Request,res:Response)=>{
  const student=currentStudent(req);if(!student){res.status(401).json({error:'Sign in to manage blocked accounts.'});return;}res.json({blocks:db.listStudentBlocks(student.id)});
@@ -290,7 +197,7 @@ app.get('/api/events', (req: Request, res: Response) => {
   res.json({ events, count: events.length });
 });
 
-app.post('/api/events', rateLimit(10, 60), (req: Request, res: Response) => {
+app.post('/api/events', rateLimit(10, 60), requireAdmin, (req: Request, res: Response) => {
   const data = req.body;
   if (!data) {
     res.status(400).json({ error: 'Invalid JSON payload' });
@@ -497,7 +404,7 @@ app.get('/api/opportunities/:oppId', (req: Request, res: Response) => {
   res.json(opp);
 });
 
-app.post('/api/opportunities', rateLimit(10, 60), (req: Request, res: Response) => {
+app.post('/api/opportunities', rateLimit(10, 60), requireAdmin, (req: Request, res: Response) => {
   const data = req.body;
   if (!data) {
     res.status(400).json({ error: 'Invalid JSON payload' });
@@ -607,7 +514,7 @@ app.get('/api/projects/:projectId', (req: Request, res: Response) => {
   res.json({ project: proj });
 });
 
-app.post('/api/projects', rateLimit(20, 60), (req: Request, res: Response) => {
+app.post('/api/projects', rateLimit(20, 60), requireAdmin, (req: Request, res: Response) => {
   const data = req.body || {};
   const title = String(data.title || '').trim();
   const tagline = String(data.tagline || '').trim();
@@ -1141,51 +1048,23 @@ app.get('/sitemap.xml', (req: Request, res: Response) => {
 });
 
 // --- Static assets ---
-const ALLOWED_EXTENSIONS = new Set(['.html', '.css', '.js', '.png', '.jpg', '.jpeg', '.svg', '.webp', '.ico', '.json', '.xml', '.txt', '.woff', '.woff2']);
-const DENIED_EXTENSIONS = new Set(['.db', '.py', '.sh', '.env', '.sqlite', '.sqlite3', '.bak', '.tar', '.gz', '.zip', '.md', '.log']);
-
-app.get('/vendor/pdfjs/:asset', (req: Request, res: Response) => {
-  const asset = String(req.params.asset);
-  if (!['pdf.min.mjs', 'pdf.worker.min.mjs'].includes(asset)) {
-    res.status(404).end();
-    return;
-  }
-  res.sendFile(path.resolve(process.cwd(), 'node_modules/pdfjs-dist/build', asset));
+const publicFiles=new Set(['india_map_data.js','roadmaps_data.js','roadmap-catalog.js','roadmap-ui.js','roadmap-ui.css','workspace-features.js','workspace-features.css','mirchi-2.css','mirchi-scroll.js','mirchi-scroll.css','logo.svg','logo.png','mirchi-logo.svg','code_mirchi_logo.jpg','assets/mirchi-realistic.png','assets/mirchi-intro-frame.svg','assets/mirchi-intro-mark.svg']);
+const pages=new Set(['','index.html','freshers-guide','guide','calendar','my-projects','admin','degree-roadmaps','internships','hiring-board','freshers-hiring','jobs','project-vault','projects','blueprints','project-ideas','portfolio-builder','portfolio','resume-builder','ats-checker','resume-audit','squad-up','team-finder','teammates','squads','find-a-hackathon','resource-shelf']);
+app.get('/vendor/pdfjs/:asset',(req,res)=>{
+  const asset=String(req.params.asset);if(!['pdf.min.mjs','pdf.worker.min.mjs'].includes(asset)){res.sendStatus(404);return;}
+  res.sendFile(path.resolve('node_modules/pdfjs-dist/build',asset));
 });
-
-app.get('*', (req: Request, res: Response) => {
-  const reqPath = req.path.replace(/^\/+/, '');
-
-  if (reqPath.startsWith('..') || reqPath.includes('backups') || reqPath.startsWith('.')) {
-    res.status(403).json({ error: 'Access denied' });
-    return;
-  }
-
-  const ext = path.extname(reqPath).toLowerCase();
-  if (
-    DENIED_EXTENSIONS.has(ext) ||
-    ['workspace.test.ts', 'app.py', 'database.py', 'backup.py', 'run.sh', 'launchpad.db', 'package.json', 'package-lock.json', 'tsconfig.json', 'metadata.json'].includes(reqPath) ||
-    reqPath.startsWith('node_modules') ||
-    reqPath.startsWith('server/')
-  ) {
-    res.status(403).json({ error: 'Access to internal system files is forbidden' });
-    return;
-  }
-
-  const localFilePath = path.resolve(process.cwd(), reqPath);
-
-  if (ALLOWED_EXTENSIONS.has(ext) && fs.existsSync(localFilePath) && fs.statSync(localFilePath).isFile()) {
-    res.sendFile(localFilePath);
-    return;
-  }
-
-  // Fallback to index.html for SPA routing
-  const indexPath = path.resolve(process.cwd(), 'index.html');
-  if (fs.existsSync(indexPath)) {
-    res.sendFile(indexPath);
-  } else {
-    res.status(404).send('Not found');
-  }
+app.get('/healthz',(_req,res)=>{db.getDb().prepare('SELECT 1').get();res.json({ok:true});});
+let pageTemplate: string | undefined;
+app.get('*',(req,res,next)=>{
+  const name=req.path.replace(/^\//,'').replace(/\/$/,'');
+  if(publicFiles.has(name)){res.sendFile(name,{root:process.cwd(),dotfiles:'deny'});return;}
+  if(!pages.has(name)){res.status(404).type('text/plain').send('Not found');return;}
+  try{
+    if(!pageTemplate||!production)pageTemplate=fs.readFileSync(path.resolve('index.html'),'utf8');
+    const html=pageTemplate.replace(/<script\b/g,`<script nonce="${res.locals.cspNonce}"`);
+    res.setHeader('Cache-Control','no-store');res.type('html').send(html);
+  }catch(error){next(error);}
 });
 
 // --- Background Backup Worker (every 12 hours) ---
@@ -1223,6 +1102,9 @@ try {
   console.error('Startup backup error:', e);
 }
 
-app.listen(PORT, HOST, () => {
+const server=app.listen(PORT, HOST, () => {
   console.log(`🌶️ CODE MIRCHI running on http://${HOST}:${PORT}`);
 });
+
+server.requestTimeout=15000;server.headersTimeout=10000;
+for(const signal of ['SIGTERM','SIGINT'] as const)process.on(signal,()=>{server.close(()=>{db.getDb().close();process.exit(0);});setTimeout(()=>process.exit(1),10000).unref();});

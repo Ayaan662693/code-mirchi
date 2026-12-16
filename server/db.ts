@@ -3,7 +3,8 @@ import path from 'node:path';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 
-const DB_PATH = path.resolve(process.cwd(), 'launchpad.db');
+import {dataPath} from './config.js';
+const DB_PATH = dataPath;
 
 let dbInstance: DatabaseSync | null = null;
 
@@ -259,6 +260,11 @@ function initSchema(db: DatabaseSync): void {
     const columns=db.prepare(`PRAGMA table_info(${table})`).all() as any[];
     if(!columns.some(row=>row.name===column))db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
   };
+  db.exec(`CREATE TABLE IF NOT EXISTS request_limits (key TEXT PRIMARY KEY, count INTEGER NOT NULL, expires_at INTEGER NOT NULL);
+    CREATE INDEX IF NOT EXISTS request_limits_expiry ON request_limits(expires_at);
+    CREATE TABLE IF NOT EXISTS admin_mfa_state (fingerprint TEXT PRIMARY KEY,last_step INTEGER NOT NULL);`);
+  ensureColumn('students','email_verified_at','TEXT');
+  ensureColumn('student_sessions','auth_provider',"TEXT NOT NULL DEFAULT 'legacy'");
   ensureColumn('squad_posts','owner_student_id','TEXT REFERENCES students(id) ON DELETE SET NULL');
   ensureColumn('events','last_verified_at','TEXT');
   ensureColumn('events','verification_note',"TEXT NOT NULL DEFAULT ''");
@@ -279,7 +285,9 @@ export function snapshotTo(destPath: string): void {
 
 export function getDb(): DatabaseSync {
   if (!dbInstance) {
+    fs.mkdirSync(path.dirname(DB_PATH),{recursive:true,mode:0o700});
     dbInstance = new DatabaseSync(DB_PATH);
+    fs.chmodSync(DB_PATH,0o600);
     dbInstance.exec('PRAGMA foreign_keys = ON;');
     initSchema(dbInstance);
   }
@@ -1126,11 +1134,11 @@ export function getStudentPublic(id: string): StudentPublic | null {
   if(row?.email?.endsWith('@phone.codemirchi.invalid'))row.email='';
   return row || null;
 }
-export function createStudentSession(tokenHash: string, studentId: string, expiresAt: number): void {
-  getDb().prepare('INSERT INTO student_sessions(token_hash,student_id,expires_at) VALUES(?,?,?)').run(tokenHash,studentId,expiresAt);
+export function createStudentSession(tokenHash: string, studentId: string, expiresAt: number, provider='legacy'): void {
+  getDb().prepare('INSERT INTO student_sessions(token_hash,student_id,expires_at,auth_provider) VALUES(?,?,?,?)').run(tokenHash,studentId,expiresAt,provider);
 }
 export function getStudentForSession(tokenHash: string): StudentPublic | null {
-  const db=getDb(); const row=db.prepare(`SELECT s.id,s.email,s.display_name FROM student_sessions ss JOIN students s ON s.id=ss.student_id WHERE ss.token_hash=? AND ss.expires_at>?`).get(tokenHash,Date.now()) as any;
+  const db=getDb(); const row=db.prepare(`SELECT s.id,s.email,s.display_name FROM student_sessions ss JOIN students s ON s.id=ss.student_id WHERE ss.token_hash=? AND ss.expires_at>? AND ss.auth_provider='google' AND s.email_verified_at IS NOT NULL`).get(tokenHash,Date.now()) as any;
   if (!row) db.prepare('DELETE FROM student_sessions WHERE token_hash=? OR expires_at<=?').run(tokenHash,Date.now());
   if(row?.email?.endsWith('@phone.codemirchi.invalid'))row.email='';
   return row || null;

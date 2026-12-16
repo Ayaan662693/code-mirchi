@@ -1,13 +1,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import {dataPath} from './config.js';
 import { snapshotTo } from './db.js';
 
-const DB_FILE = path.resolve(process.cwd(), 'launchpad.db');
-const BACKUPS_DIR = path.resolve(process.cwd(), 'backups');
+const DB_FILE = dataPath;
+const BACKUPS_DIR = path.resolve(process.env.BACKUP_DIR || 'backups');
 
 export function ensureBackupDir(): void {
   if (!fs.existsSync(BACKUPS_DIR)) {
-    fs.mkdirSync(BACKUPS_DIR, { recursive: true });
+    fs.mkdirSync(BACKUPS_DIR, { recursive: true, mode: 0o700 });
   }
 }
 
@@ -53,6 +54,7 @@ export function createBackup(): {
   try {
     if (fs.existsSync(backupFilepath)) fs.unlinkSync(backupFilepath); // VACUUM INTO refuses to overwrite
     snapshotTo(backupFilepath);
+    fs.chmodSync(backupFilepath,0o600);
     const stat = fs.statSync(backupFilepath);
 
     rotateBackups(10);

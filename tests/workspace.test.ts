@@ -16,6 +16,8 @@ const d=db.getDb();
 const a=db.createStudent('a@test.invalid','Student A','hash','salt');
 const b=db.createStudent('b@test.invalid','Student B','hash','salt');
 const adminKey='test-admin-'+crypto.randomUUID();process.env.ADMIN_API_KEY=adminKey;
+process.env.ADMIN_TOTP_SECRET='JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP';
+const {totp}=await import('../server/security.js');
 delete process.env.GOOGLE_CLIENT_ID;delete process.env.GOOGLE_CLIENT_SECRET;delete process.env.PUBLIC_ORIGIN;delete process.env.TWILIO_ACCOUNT_SID;
 const app=express();app.use('/api',sameOrigin);app.use(express.json());
 const requireAdmin=(req:any,res:any,next:any)=>hasAdminSession(req,adminKey)?next():res.status(401).json({error:'Unauthorized'});
@@ -66,14 +68,14 @@ test('resume and portfolio drafts persist privately and appear in account export
 test('admin login issues HttpOnly cookie, rejects students and wrong keys, and logout revokes it',async()=>{
  assert.equal((await call('/api/admin/overview',a.id)).r.status,401);
  assert.equal((await call('/api/auth/admin/login','','POST',{key:'wrong'})).r.status,401);
- const login=await call('/api/auth/admin/login','','POST',{key:adminKey});assert.equal(login.r.status,200);
+ const login=await call('/api/auth/admin/login','','POST',{key:adminKey,code:totp(process.env.ADMIN_TOTP_SECRET!,Math.floor(Date.now()/30000))});assert.equal(login.r.status,200);
  const header=login.r.headers.get('set-cookie')!;assert.match(header,/HttpOnly/);assert.match(header,/SameSite=Lax/);
  const Cookie=header.split(';')[0];assert.equal((await call('/api/admin/overview','','GET',undefined,{Cookie})).r.status,200);
  await call('/api/auth/admin/logout','','POST',{}, {Cookie});assert.equal((await call('/api/admin/overview','','GET',undefined,{Cookie})).r.status,401);
 });
 test('cross-origin mutation is blocked; unconfigured providers fail closed',async()=>{
- assert.equal((await call('/api/auth/admin/login','','POST',{key:adminKey},{Origin:'https://evil.example'})).r.status,403);
- assert.equal((await call('/api/auth/phone/start','','POST',{phone:'+919876543210'})).r.status,503);
+ assert.equal((await call('/api/auth/admin/login','','POST',{key:adminKey,code:totp(process.env.ADMIN_TOTP_SECRET!,Math.floor(Date.now()/30000))},{Origin:'https://evil.example'})).r.status,403);
+ assert.equal((await call('/api/auth/phone/start','','POST',{phone:'+919876543210'})).r.status,410);
  const config=(await call('/api/auth/providers')).data;assert.equal(config.google,false);assert.equal(config.phone,false);
  const r=await fetch(base+'/api/auth/google/start',{redirect:'manual'});assert.equal(r.headers.get('location'),'/?auth_error=google_unavailable');
 });
@@ -84,19 +86,13 @@ test('Google ID token verifies cryptographic signature and rejects wrong nonce, 
  const sign=(extra:any={})=>{const head=Buffer.from(JSON.stringify({alg:'RS256',kid:'test'})).toString('base64url'),body=Buffer.from(JSON.stringify({iss:'https://accounts.google.com',aud:'client',exp:Date.now()/1000+60,iat:Date.now()/1000,nonce:'nonce',email_verified:true,sub:'google-user',email:'a@example.com',...extra})).toString('base64url');return head+'.'+body+'.'+crypto.sign('RSA-SHA256',Buffer.from(head+'.'+body),pair.privateKey).toString('base64url');};
  try{assert.equal((await verifyGoogleToken(sign(),'client','nonce')).sub,'google-user');await assert.rejects(verifyGoogleToken(sign(),'other','nonce'));await assert.rejects(verifyGoogleToken(sign(),'client','bad'));await assert.rejects(verifyGoogleToken(sign({exp:1}),'client','nonce'));await assert.rejects(verifyGoogleToken(sign({email_verified:false}),'client','nonce'));const jwt=sign();await assert.rejects(verifyGoogleToken(jwt.slice(0,-5)+'aaaaa','client','nonce'));}finally{globalThis.fetch=originalFetch;}
 });
-test('phone verification binds challenge to browser and accepts a code only once (mock provider)',async()=>{
+test('phone sign-in remains disabled even if old provider credentials exist',async()=>{
  process.env.TWILIO_ACCOUNT_SID='test';process.env.TWILIO_AUTH_TOKEN='test';process.env.TWILIO_VERIFY_SERVICE_SID='test';
- const originalFetch=globalThis.fetch;
- globalThis.fetch=(async(input:any,options:any)=>String(input).startsWith('https://verify.twilio.com/')?new Response(JSON.stringify({status:String(input).endsWith('VerificationCheck')?(String(options.body).includes('Code=123456')?'approved':'pending'):'pending'}),{status:200}):originalFetch(input,options)) as any;
- try{
-  const start=await call('/api/auth/phone/start','','POST',{phone:'+15555550123',name:'Phone tester'});assert.equal(start.r.status,200);const Cookie=start.r.headers.get('set-cookie')!.split(';')[0];
-  assert.equal((await call('/api/auth/phone/check','','POST',{code:'123456'})).r.status,400);
-  assert.equal((await call('/api/auth/phone/check','','POST',{code:'000000'},{Cookie})).r.status,401);
-  const verified=await call('/api/auth/phone/check','','POST',{code:'123456'},{Cookie});assert.equal(verified.r.status,200);assert.equal(verified.data.student.email,'');
-  assert.equal((await call('/api/auth/phone/check','','POST',{code:'123456'},{Cookie})).r.status,400);
- }finally{globalThis.fetch=originalFetch;delete process.env.TWILIO_ACCOUNT_SID;}
+ assert.equal((await call('/api/auth/phone/start','','POST',{phone:'+15555550123'})).r.status,410);
+ assert.equal((await call('/api/auth/phone/check','','POST',{code:'123456'})).r.status,410);
+ delete process.env.TWILIO_ACCOUNT_SID;
 });
-test('existing email requires explicit Google linking, then Google signs into the same student',async()=>{
+test('verified Google sign-in preserves an existing account and disables its password',async()=>{
  const pair=crypto.generateKeyPairSync('rsa',{modulusLength:2048}),jwk:any=pair.publicKey.export({format:'jwk'});jwk.kid='link-test';
  const originalFetch=globalThis.fetch;
  process.env.GOOGLE_CLIENT_ID='link-client';process.env.GOOGLE_CLIENT_SECRET='test-secret';process.env.PUBLIC_ORIGIN=base;
@@ -105,7 +101,7 @@ test('existing email requires explicit Google linking, then Google signs into th
   if(String(input)==='https://www.googleapis.com/oauth2/v3/certs')return new Response(JSON.stringify({keys:[jwk]}));
   if(String(input)==='https://oauth2.googleapis.com/token'){
    const header=Buffer.from(JSON.stringify({alg:'RS256',kid:jwk.kid})).toString('base64url');
-   const body=Buffer.from(JSON.stringify({iss:'https://accounts.google.com',aud:'link-client',exp:Date.now()/1000+60,iat:Date.now()/1000,nonce,email_verified:true,email:a.email,sub:'linked-google-user'})).toString('base64url');
+   const body=Buffer.from(JSON.stringify({iss:'https://accounts.google.com',aud:'link-client',exp:Date.now()/1000+60,iat:Date.now()/1000,nonce,email_verified:true,hd:"test.invalid",email:a.email,sub:'linked-google-user'})).toString('base64url');
    return new Response(JSON.stringify({id_token:header+'.'+body+'.'+crypto.sign('RSA-SHA256',Buffer.from(header+'.'+body),pair.privateKey).toString('base64url')}));
   }
   return originalFetch(input,options);
@@ -117,11 +113,13 @@ test('existing email requires explicit Google linking, then Google signs into th
   return fetch(base+'/api/auth/google/callback?code=test&state='+location.searchParams.get('state'),{redirect:'manual',headers:{...headers,Cookie:start.headers.get('set-cookie')!.split(';')[0]}});
  };
  try{
-  assert.equal((await flow()).headers.get('location'),'/?auth_error=existing_account');
-  assert.equal(d.prepare("SELECT count(*) AS n FROM auth_identities WHERE provider='google'").get()!.n,0);
+  assert.equal((await flow()).headers.get('location'),'/?auth_success=google');
+  assert.equal(d.prepare("SELECT count(*) AS n FROM auth_identities WHERE provider='google'").get()!.n,1);
   assert.equal((await flow(true,a.id)).headers.get('location'),'/?auth_success=google');
   const login=await flow();assert.equal(login.headers.get('x-test-student'),a.id);
   assert.equal(d.prepare("SELECT student_id FROM auth_identities WHERE provider='google'").get()!.student_id,a.id);
   assert.equal(db.getStudentByEmail(a.email)!.id,a.id);
+  assert.equal(db.getStudentByEmail(a.email)!.password_hash,'!external');
+  assert.ok(db.getStudentByEmail(a.email)!.email_verified_at);
  }finally{globalThis.fetch=originalFetch;delete process.env.GOOGLE_CLIENT_ID;delete process.env.GOOGLE_CLIENT_SECRET;delete process.env.PUBLIC_ORIGIN;}
 });
